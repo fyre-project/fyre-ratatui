@@ -26,7 +26,7 @@ Fyre Ratatui translates live server-driven VML trees, atomic `RenderOp` diffs, a
 
 | Crate | Purpose |
 | --- | --- |
-| **`crates/fyre-bridge`** | Pure-Rust VML 2.0 strict case-preserving XML parser (`quick-xml` + explicit DTD/XXE guards), VSS 1.0 Core cascade engine (`@import`, `@layer`, `@media`, `@supports`, `&` nesting, `--*` tokens, `var()`, `attr()`, `reset;`, interned `style_table` diffs), RFC 9110 `FyreClientProfile`, VML §5 4-tier `FyreLifecycleTemplateStore`, and `LocalVmlMockHost`. |
+| **`crates/fyre-bridge`** | Zero-dependency Rust bridge crate delegating VML 2.0 parsing/serialization (with strict XXE/DTD guards), VSS 1.0 Core cascade resolution (`@import`, `@layer`, `@media`, `@supports`, `&` nesting, `--*` tokens, `var()`, `attr()`, `reset;`, interned `style_table` diffs), RFC 9110 `FyreClientProfile` negotiation, and `LocalVmlMockHost` over `FYRE_WIRE_V1` FFI to the shared Zig `crane-mock` static library (`libcrane_mock.a`), paired with VML §5 4-tier `FyreLifecycleTemplateStore`. |
 | **`crates/fyre-ratatui`** | O(1) reactive `FyreStore`, authentic Ratatui VSS modifier parser (`RatatuiResolvedStyle`), `FyreTabSession` / `FyreEngine`, native Ratatui `Frame` widget renderer (layouts, typography, controls, `Table`, `List`, `Gauge`, `LineGauge`, `Sparkline`, `BarChart`, Braille `Canvas`, animations, `Clear`-backed modals/dialogs/lifecycle overlays), mouse hit-testing, and `TestBackend` snapshot/ANSI helpers. |
 | **`crates/fyre-showcase-kit`** | Interactive **14-screen showcase** (`ShowcaseApp`, `ShowcaseController`, fixtures, `/styles/ratatui.vss` + `/styles/tokens.vss`), adaptive sidebar (`>= 90` cols) / compact top strip (`< 90` cols), and 3-tab Source Inspector (`i`). |
 | **`crates/fyre-showcase-cli`** | `fyre-ratatui` binary with panic-safe `crossterm` event loop and deterministic headless `TestBackend` `--dump` mode. |
@@ -127,3 +127,10 @@ println!("{frame}");
 - `[` / `]` — Previous / next showcase route
 - Mouse click & scroll wheel supported natively
 - `q` / `Ctrl+C` — Quit
+
+## Specifications & Shared Engine
+
+- **VML 2.0 Specification (`text/ratatui+vml`)**: https://github.com/fyre-project/vml-spec
+- **VSS 1.0 Specification (`text/ratatui+vss` & `text/vss`)**: https://github.com/fyre-project/vss-spec
+- **Shared Zig Mock Crane Engine (`crane-mock`)**: https://github.com/fyre-project/crane-mock (refresh vendored static libraries via `./scripts/sync-crane-mock.sh`)
+- **Fyre Client Specification & Skill**: https://github.com/fyre-project/client-spec

@@ -15,7 +15,6 @@ authors = ["Fyre Contributors"]
 rust-version = "1.85"
 
 [workspace.dependencies]
-quick-xml = "0.42.0"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 fyre-bridge = { path = "crates/fyre-bridge" }

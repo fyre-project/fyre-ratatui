@@ -1,9 +1,12 @@
-//! Terminal-authentic client capability profile and RFC 9110 `Accept` negotiation for `text/ratatui+vml`.
+//! Terminal-authentic client capability profile and RFC 9110 `Accept` negotiation for `text/ratatui+vml`,
+//! delegating header parsing and formatting to the shared Zig `crane-mock` engine.
 
 use std::collections::BTreeMap;
 use std::env;
 
-use crate::{FYRE_DIALECT, VML_LEGACY_MEDIA_TYPE, VML_MEDIA_TYPE};
+use crate::ffi;
+use crate::wire::{WireClientProfile, WireReader, encode_client_profile};
+use crate::{FYRE_DIALECT, VML_MEDIA_TYPE};
 
 /// Terminal environment target family negotiated in `Accept: text/ratatui+vml; target=...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -247,101 +250,81 @@ impl FyreClientProfile {
         }
     }
 
-    /// Emits an RFC 9110 `Accept` header value negotiating `text/ratatui+vml` with all profile parameters.
+    /// Emits an RFC 9110 `Accept` header value negotiating `text/ratatui+vml` with all profile
+    /// parameters via `crane_accept_format`.
     #[must_use]
     pub fn accept_header(&self) -> String {
-        let parts = [
-            VML_MEDIA_TYPE.to_owned(),
-            format!("target={}", self.target.as_str()),
-            format!("color-depth={}", self.color_depth.as_str()),
-            format!("color-scheme={}", self.color_scheme.as_str()),
-            format!("cols={}", self.cols),
-            format!("rows={}", self.rows),
-            format!("unicode={}", self.unicode),
-            format!("mouse={}", self.mouse),
-            format!("locale={}", format_rfc9110_param_value(&self.locale)),
-            format!("os={}", format_rfc9110_param_value(&self.os)),
-            format!("term={}", format_rfc9110_param_value(&self.term)),
-            format!("reduced-motion={}", self.reduced_motion),
-        ];
-        parts.join("; ")
+        let wire = WireClientProfile::from_fyre(self);
+        let bytes = encode_client_profile(&wire);
+        ffi::accept_format(&bytes).unwrap_or_else(|_| VML_MEDIA_TYPE.to_owned())
     }
 
-    /// Parses an RFC 9110 `Accept` header containing `text/ratatui+vml` or legacy `application/ratatui+vml`.
+    /// Parses an RFC 9110 `Accept` header containing `text/ratatui+vml` or legacy
+    /// `application/ratatui+vml` via `crane_accept_parse_detailed`.
     #[must_use]
     pub fn parse_accept_header(header: &str) -> Option<Self> {
-        for media_range in split_outside_quotes(header, ',') {
-            let mut segments = split_outside_quotes(media_range, ';');
-            let media_type = segments.next()?.trim().to_ascii_lowercase();
-            if media_type != VML_MEDIA_TYPE && media_type != VML_LEGACY_MEDIA_TYPE {
-                continue;
-            }
+        let (owned_wire, _quality) = ffi::accept_parse_detailed(header, FYRE_DIALECT)?;
+        let mut reader = WireReader::new(owned_wire.as_slice());
+        let wire = reader.read_client_profile().ok()?;
+        Some(Self::from_wire_profile(&wire))
+    }
 
-            let mut params = BTreeMap::new();
-            for segment in segments {
-                let seg = segment.trim();
-                let Some((raw_key, raw_val)) = seg.split_once('=') else {
-                    continue;
-                };
-                let key = raw_key.trim().to_ascii_lowercase();
-                if key.is_empty() {
-                    continue;
-                }
-                let val = unquote_rfc9110(raw_val.trim());
-                params.insert(key, val);
-            }
+    /// Converts a decoded `crane-mock` [`WireClientProfile`] into a Ratatui [`FyreClientProfile`].
+    #[must_use]
+    pub(crate) fn from_wire_profile(wire: &WireClientProfile) -> Self {
+        let params: BTreeMap<&str, &str> = wire
+            .params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
 
-            let mut profile = Self::default();
-            if let Some(target) = params
-                .get("target")
-                .and_then(|v| FyreTerminalTarget::from_wire(v))
-            {
-                profile.target = target;
-            }
-            if let Some(depth) = params
-                .get("color-depth")
-                .and_then(|v| FyreColorDepth::from_wire(v))
-            {
-                profile.color_depth = depth;
-            }
-            if let Some(scheme) = params
-                .get("color-scheme")
-                .and_then(|v| FyreColorScheme::from_wire(v))
-            {
-                profile.color_scheme = scheme;
-            }
-            if let Some(cols) = params.get("cols").and_then(|v| v.parse::<u16>().ok()) {
-                profile.cols = cols;
-            }
-            if let Some(rows) = params.get("rows").and_then(|v| v.parse::<u16>().ok()) {
-                profile.rows = rows;
-            }
-            if let Some(unicode) = params.get("unicode").and_then(|v| parse_bool_token(v)) {
-                profile.unicode = unicode;
-            }
-            if let Some(mouse) = params.get("mouse").and_then(|v| parse_bool_token(v)) {
-                profile.mouse = mouse;
-            }
-            if let Some(locale) = params.get("locale").filter(|v| !v.trim().is_empty()) {
-                profile.locale = locale.clone();
-            }
-            if let Some(os) = params.get("os").filter(|v| !v.trim().is_empty()) {
-                profile.os = os.clone();
-            }
-            if let Some(term) = params.get("term").filter(|v| !v.trim().is_empty()) {
-                profile.term = term.clone();
-            }
-            if let Some(rm) = params
-                .get("reduced-motion")
-                .and_then(|v| parse_bool_token(v))
-            {
-                profile.reduced_motion = rm;
-            }
-
-            return Some(profile);
+        let mut profile = Self::default();
+        if let Some(target) = params
+            .get("target")
+            .and_then(|v| FyreTerminalTarget::from_wire(v))
+        {
+            profile.target = target;
         }
-
-        None
+        if let Some(depth) = params
+            .get("color-depth")
+            .and_then(|v| FyreColorDepth::from_wire(v))
+        {
+            profile.color_depth = depth;
+        }
+        if let Some(scheme) = params
+            .get("color-scheme")
+            .and_then(|v| FyreColorScheme::from_wire(v))
+        {
+            profile.color_scheme = scheme;
+        }
+        if let Some(cols) = params.get("cols").and_then(|v| v.parse::<u16>().ok()) {
+            profile.cols = cols;
+        }
+        if let Some(rows) = params.get("rows").and_then(|v| v.parse::<u16>().ok()) {
+            profile.rows = rows;
+        }
+        if let Some(unicode) = params.get("unicode").and_then(|v| parse_bool_token(v)) {
+            profile.unicode = unicode;
+        }
+        if let Some(mouse) = params.get("mouse").and_then(|v| parse_bool_token(v)) {
+            profile.mouse = mouse;
+        }
+        if let Some(locale) = params.get("locale").filter(|v| !v.trim().is_empty()) {
+            profile.locale = (*locale).to_owned();
+        }
+        if let Some(os) = params.get("os").filter(|v| !v.trim().is_empty()) {
+            profile.os = (*os).to_owned();
+        }
+        if let Some(term) = params.get("term").filter(|v| !v.trim().is_empty()) {
+            profile.term = (*term).to_owned();
+        }
+        if let Some(rm) = params
+            .get("reduced-motion")
+            .and_then(|v| parse_bool_token(v))
+        {
+            profile.reduced_motion = rm;
+        }
+        profile
     }
 }
 
@@ -373,74 +356,4 @@ fn normalize_locale(raw: &str) -> String {
     } else {
         base.replace('_', "-")
     }
-}
-
-fn is_rfc9110_tchar(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
-            | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
-    )
-}
-
-fn format_rfc9110_param_value(raw: &str) -> String {
-    if !raw.is_empty() && raw.bytes().all(is_rfc9110_tchar) {
-        return raw.to_owned();
-    }
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
-    for ch in raw.chars() {
-        if ch == '\\' || ch == '"' {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
-}
-
-fn unquote_rfc9110(raw: &str) -> String {
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        let inner = &raw[1..raw.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                if let Some(escaped) = chars.next() {
-                    out.push(escaped);
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    } else {
-        raw.to_owned()
-    }
-}
-
-fn split_outside_quotes(input: &str, delimiter: char) -> impl Iterator<Item = &str> {
-    let mut slices = Vec::new();
-    let mut start = 0usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-
-    for (idx, ch) in input.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-        } else if ch == '"' {
-            in_quotes = true;
-        } else if ch == delimiter {
-            slices.push(&input[start..idx]);
-            start = idx + ch.len_utf8();
-        }
-    }
-    slices.push(&input[start..]);
-    slices.into_iter()
 }

@@ -1,16 +1,18 @@
 //! Core Fyre bridge crate implementing VML 2.0 (`text/ratatui+vml`) and VSS 1.0 (`text/ratatui+vss`)
-//! for native Ratatui (`ratatui 0.30.2`) applications.
+//! for native Ratatui (`ratatui 0.30.2`) applications, backed by the shared Zig `crane-mock` engine.
 //!
 //! # Architecture
 //! - [`types`] — Core DOM snapshots, [`RenderOp`], [`RenderCommit`], input events, dialogs,
 //!   navigation events, connection states, and VML §5 4-tier lifecycle templates.
-//! - [`profile`] — Terminal-authentic [`FyreClientProfile`] and RFC 9110 `Accept` negotiation.
-//! - [`vml_parser`] — Strict case-preserving XML VML 2.0 parser with XXE/DTD guards.
+//! - [`profile`] — Terminal-authentic [`FyreClientProfile`] and RFC 9110 `Accept` negotiation
+//!   delegated to `crane-mock`.
+//! - [`vml_parser`] — Strict case-preserving XML VML 2.0 parser/serializer with XXE/DTD guards
+//!   delegated to `crane-mock`.
 //! - [`vss`] — Framework-agnostic VSS 1.0 Core parser, cascade engine, `@import`, `@layer`,
 //!   `@media`, `@supports`, CSS nesting, `var()`/`attr()` with billion-laughs DoS protection,
-//!   inline `style` folding, and interned style diffing.
+//!   inline `style` folding, and interned style diffing delegated to `crane-mock`.
 //! - [`mock_host`] — Synchronous channel-based [`FyreHost`] trait and [`LocalVmlMockHost`]
-//!   tailored for Ratatui's event loop.
+//!   wrapping `crane_mock_host_t` for Ratatui's event loop.
 
 /// Canonical Fyre dialect identifier for Ratatui.
 pub const FYRE_DIALECT: &str = "ratatui";
@@ -25,11 +27,19 @@ pub const VSS_LEGACY_MEDIA_TYPE: &str = "application/ratatui+vss";
 /// Dialect-agnostic VSS MIME media type.
 pub const VSS_GENERIC_MEDIA_TYPE: &str = "text/vss";
 
+pub(crate) mod ffi;
 pub mod mock_host;
 pub mod profile;
 pub mod types;
 pub mod vml_parser;
 pub mod vss;
+pub(crate) mod wire;
+
+/// Returns the version string reported by the linked shared Zig `crane-mock` static library.
+#[must_use]
+pub fn crane_mock_version() -> &'static str {
+    ffi::mock_version()
+}
 
 pub use mock_host::{FyreHost, FyreHostEvent, FyreRouteResponse, LocalVmlMockHost};
 pub use profile::{

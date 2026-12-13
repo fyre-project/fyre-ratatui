@@ -1,15 +1,15 @@
-//! Strict case-preserving VML 2.0 (`text/ratatui+vml`) XML parser with XXE/DTD security guards.
+//! Strict case-preserving VML 2.0 (`text/ratatui+vml`) XML parser and serializer with XXE/DTD
+//! security guards, delegating parsing and serialization to the shared Zig `crane-mock` engine.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use quick_xml::{Reader, XmlVersion};
-use quick_xml::events::{BytesStart, Event};
-
+use crate::ffi;
 use crate::types::{
     FyreControlState, FyreDiagnostic, FyreInteractionStates, FyreLifecyclePresentation,
     FyreLifecycleTemplate, FyreLifecycleTemplateKind, FyreNodeId, FyreNodeKind, FyreSubtreeNode,
 };
+use crate::wire::{WireNodeKind, WireReader, WireSubtreeNode, encode_subtree_node};
 
 /// Maximum XML element nesting depth permitted by [`LocalVmlParser`].
 pub const MAX_VML_NESTING_DEPTH: usize = 512;
@@ -73,7 +73,10 @@ impl fmt::Display for VmlParseError {
             }
             Self::UnclosedTag { tag } => write!(f, "Unclosed VML element <{tag}>"),
             Self::MismatchedTag { expected, found } => {
-                write!(f, "Mismatched VML closing tag: expected </{expected}>, found </{found}>")
+                write!(
+                    f,
+                    "Mismatched VML closing tag: expected </{expected}>, found </{found}>"
+                )
             }
             Self::MissingRootElement => write!(f, "VML document did not contain a root element"),
             Self::MaxDepthExceeded { limit } => {
@@ -154,7 +157,8 @@ pub struct ParsedVmlDocument {
     pub diagnostics: Vec<FyreDiagnostic>,
 }
 
-/// Strict case-preserving XML parser for Fyre VML 2.0 (`text/ratatui+vml`).
+/// Strict case-preserving XML parser and serializer for Fyre VML 2.0 (`text/ratatui+vml`),
+/// backed by the shared Zig `crane-mock` engine.
 pub struct LocalVmlParser;
 
 impl LocalVmlParser {
@@ -163,7 +167,8 @@ impl LocalVmlParser {
         Self::parse_with_start_id(vml, FyreNodeId(1))
     }
 
-    /// Parses a VML document or fragment allocating sequential node IDs from `start_id`.
+    /// Parses a VML document or fragment allocating sequential node IDs from `start_id`
+    /// via `crane_vml_parse_ex`.
     pub fn parse_with_start_id(
         vml: &str,
         start_id: FyreNodeId,
@@ -172,110 +177,69 @@ impl LocalVmlParser {
             return Err(VmlParseError::EmptyInput);
         }
 
-        let (sanitized, doctype) = sanitize_prolog_and_reject_disallowed_dtd(vml)?;
+        // Enforce Ratatui-dialect doctype policy (`ratatui+vml` or `vml` only) before delegating
+        // all XML parsing and XXE/DTD guards to `crane_vml_parse_ex`.
+        let doctype = extract_and_validate_ratatui_doctype(vml)?;
 
         let mut next_id = if start_id.0 == 0 { 1 } else { start_id.0 };
-        let mut allocate_id = || -> FyreNodeId {
-            let id = FyreNodeId(next_id);
-            next_id = next_id.saturating_add(1);
+        let allocate_id = |id_counter: &mut u64| -> FyreNodeId {
+            let id = FyreNodeId(*id_counter);
+            *id_counter = id_counter.saturating_add(1);
             id
         };
 
-        let mut reader = Reader::from_str(&sanitized);
-        reader.config_mut().check_end_names = true;
-        reader.config_mut().trim_text(false);
-
-        let mut stack: Vec<ParseFrame> = Vec::new();
-        let mut top_level: Vec<FyreSubtreeNode> = Vec::new();
-
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(ref e)) => {
-                    if stack.len() >= MAX_VML_NESTING_DEPTH {
-                        return Err(VmlParseError::MaxDepthExceeded {
-                            limit: MAX_VML_NESTING_DEPTH,
-                        });
-                    }
-                    flush_text_into_parent(&mut stack, &mut allocate_id);
-                    let frame = build_frame(e, &mut allocate_id, reader.buffer_position())?;
-                    stack.push(frame);
-                }
-                Ok(Event::Empty(ref e)) => {
-                    if stack.len() >= MAX_VML_NESTING_DEPTH {
-                        return Err(VmlParseError::MaxDepthExceeded {
-                            limit: MAX_VML_NESTING_DEPTH,
-                        });
-                    }
-                    flush_text_into_parent(&mut stack, &mut allocate_id);
-                    let frame = build_frame(e, &mut allocate_id, reader.buffer_position())?;
-                    let node = frame.into_node();
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(node);
-                    } else {
-                        top_level.push(node);
-                    }
-                }
-                Ok(Event::End(ref e)) => {
-                    flush_text_into_parent(&mut stack, &mut allocate_id);
-                    let end_name = e.name().as_ref().to_owned();
-                    let Some(frame) = stack.pop() else {
-                        return Err(VmlParseError::MismatchedTag {
-                            expected: "<none>".to_owned(),
-                            found: end_name,
-                        });
-                    };
-                    if frame.tag != end_name {
-                        return Err(VmlParseError::MismatchedTag {
-                            expected: frame.tag,
-                            found: end_name,
-                        });
-                    }
-                    let node = frame.into_node();
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(node);
-                    } else {
-                        top_level.push(node);
-                    }
-                }
-                Ok(Event::Text(ref e)) => {
-                    if let Some(parent) = stack.last_mut() {
-                        parent.text_buf.push_str(&e.xml10_content());
-                    }
-                }
-                Ok(Event::GeneralRef(ref e)) => {
-                    let resolved = resolve_safe_general_ref(e, reader.buffer_position())?;
-                    if let Some(parent) = stack.last_mut() {
-                        parent.text_buf.push_str(&resolved);
-                    }
-                }
-                Ok(Event::CData(ref e)) => {
-                    if let Some(parent) = stack.last_mut() {
-                        parent.text_buf.push_str(&e.xml10_content());
-                    }
-                }
-                Ok(Event::DocType(_)) => {
-                    // Defense-in-depth: safe prolog doctypes were already stripped above.
-                    return Err(VmlParseError::DisallowedDtd {
-                        line: 1,
-                        column: 1,
-                        detail: "Disallowed DOCTYPE declaration encountered by XML reader."
-                            .to_owned(),
-                    });
-                }
-                Ok(Event::Comment(_) | Event::Decl(_) | Event::PI(_)) => {}
-                Ok(Event::Eof) => break,
-                Err(err) => {
-                    return Err(VmlParseError::XmlError {
-                        detail: err.to_string(),
-                        position: reader.buffer_position(),
-                    });
-                }
+        let parsed_raw = ffi::vml_parse_ex(vml, &mut next_id, false);
+        let wire_doc = match parsed_raw {
+            Ok(bytes) => {
+                let mut reader = WireReader::new(bytes.as_slice());
+                reader
+                    .read_subtree_node()
+                    .map_err(|e| VmlParseError::XmlError {
+                        detail: format!("Failed to decode crane-mock VML wire payload: {e:?}"),
+                        position: 0,
+                    })?
             }
-        }
+            Err(raw_err) => {
+                // `extract_envelope = false` rejects multi-root fragments (`<Text>One</Text><Text>Two</Text>`)
+                // while `extract_envelope = true` parses multi-root fragments into a synthetic `<Group>`.
+                if raw_err.message.contains("Malformed XML") {
+                    let mut frag_next = next_id;
+                    if let Ok(env_bytes) = ffi::vml_parse_ex(vml, &mut frag_next, true) {
+                        let mut reader = WireReader::new(env_bytes.as_slice());
+                        if let Ok(env_root) = reader.read_envelope_root()
+                            && env_root.kind == WireNodeKind::Element
+                            && env_root.tag_name == "Group"
+                            && env_root.children.len() > 1
+                        {
+                            let children: Vec<FyreSubtreeNode> =
+                                env_root.children.iter().map(WireSubtreeNode::to_fyre).collect();
+                            enforce_depth_limit(&children, 1)?;
+                            next_id = frag_next;
+                            let root = FyreSubtreeNode::fragment(FyreNodeId(env_root.id), children);
+                            return Ok(ParsedVmlDocument {
+                                doctype,
+                                is_fragment: true,
+                                head: VmlHeadMetadata::default(),
+                                document_root: root.clone(),
+                                root,
+                                next_node_id: FyreNodeId(next_id),
+                                diagnostics: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                return Err(classify_ffi_error(vml, raw_err));
+            }
+        };
 
-        if let Some(open) = stack.pop() {
-            return Err(VmlParseError::UnclosedTag { tag: open.tag });
-        }
+        let mut top_level: Vec<FyreSubtreeNode> = wire_doc
+            .children
+            .iter()
+            .filter(|c| !matches!(c.kind, WireNodeKind::Comment | WireNodeKind::DocumentType))
+            .map(WireSubtreeNode::to_fyre)
+            .collect();
+
+        enforce_depth_limit(&top_level, 0)?;
 
         let has_element = top_level.iter().any(|n| n.kind == FyreNodeKind::Element);
         if !has_element {
@@ -283,8 +247,9 @@ impl LocalVmlParser {
         }
 
         let mut diagnostics = Vec::new();
-        let is_vml_envelope =
-            top_level.len() == 1 && top_level[0].kind == FyreNodeKind::Element && top_level[0].tag == "vml";
+        let is_vml_envelope = top_level.len() == 1
+            && top_level[0].kind == FyreNodeKind::Element
+            && top_level[0].tag == "vml";
 
         if is_vml_envelope {
             let document_root = top_level.pop().expect("checked len == 1");
@@ -294,7 +259,7 @@ impl LocalVmlParser {
 
             for child in &document_root.children {
                 if child.kind == FyreNodeKind::Element && child.tag == "head" {
-                    extract_head_metadata(child, &mut head, &mut diagnostics, &mut allocate_id);
+                    extract_head_metadata(child, &mut head, &mut diagnostics, &mut next_id);
                 } else if child.kind == FyreNodeKind::Element && child.tag == "body" {
                     body_node = Some(child.clone());
                 } else if child.kind == FyreNodeKind::Element {
@@ -307,10 +272,9 @@ impl LocalVmlParser {
             } else if fallback_view_children.len() == 1 {
                 fallback_view_children.pop().expect("checked len == 1")
             } else if !fallback_view_children.is_empty() {
-                FyreSubtreeNode::fragment(allocate_id(), fallback_view_children)
+                FyreSubtreeNode::fragment(allocate_id(&mut next_id), fallback_view_children)
             } else {
-                // `<vml>` with only `<head>` or empty content -> synthetic empty Fragment root.
-                FyreSubtreeNode::fragment(allocate_id(), Vec::new())
+                FyreSubtreeNode::fragment(allocate_id(&mut next_id), Vec::new())
             };
 
             Ok(ParsedVmlDocument {
@@ -326,7 +290,7 @@ impl LocalVmlParser {
             let root = if top_level.len() == 1 {
                 top_level.pop().expect("checked len == 1")
             } else {
-                FyreSubtreeNode::fragment(allocate_id(), top_level)
+                FyreSubtreeNode::fragment(allocate_id(&mut next_id), top_level)
             };
             let document_root = root.clone();
             Ok(ParsedVmlDocument {
@@ -340,146 +304,220 @@ impl LocalVmlParser {
             })
         }
     }
+
+    /// Serializes a [`FyreSubtreeNode`] tree back into canonical VML XML markup via
+    /// `crane_vml_serialize`.
+    pub fn serialize(node: &FyreSubtreeNode) -> Result<String, VmlParseError> {
+        let wire = WireSubtreeNode::from_fyre(node);
+        let bytes = encode_subtree_node(&wire);
+        ffi::vml_serialize(&bytes).map_err(|status| VmlParseError::XmlError {
+            detail: format!("crane_vml_serialize failed with status {status}"),
+            position: 0,
+        })
+    }
 }
 
-struct ParseFrame {
-    id: FyreNodeId,
-    tag: String,
-    attributes: BTreeMap<String, String>,
-    inline_style: Option<String>,
-    control_state: Option<FyreControlState>,
-    interaction_states: FyreInteractionStates,
-    children: Vec<FyreSubtreeNode>,
-    text_buf: String,
-}
-
-impl ParseFrame {
-    fn into_node(self) -> FyreSubtreeNode {
-        FyreSubtreeNode {
-            id: self.id,
-            kind: FyreNodeKind::Element,
-            tag: self.tag,
-            text: String::new(),
-            attributes: self.attributes,
-            children: self.children,
-            inline_style: self.inline_style,
-            resolved_styles: Vec::new(),
-            control_state: self.control_state,
-            interaction_states: self.interaction_states,
+fn enforce_depth_limit(roots: &[FyreSubtreeNode], base_depth: usize) -> Result<(), VmlParseError> {
+    let mut stack: Vec<(&FyreSubtreeNode, usize)> =
+        roots.iter().map(|n| (n, base_depth + 1)).collect();
+    while let Some((node, depth)) = stack.pop() {
+        if node.kind == FyreNodeKind::Element && depth > MAX_VML_NESTING_DEPTH {
+            return Err(VmlParseError::MaxDepthExceeded {
+                limit: MAX_VML_NESTING_DEPTH,
+            });
+        }
+        let next_depth = if node.kind == FyreNodeKind::Element {
+            depth + 1
+        } else {
+            depth
+        };
+        for child in &node.children {
+            stack.push((child, next_depth));
         }
     }
+    Ok(())
 }
 
-fn build_frame(
-    e: &BytesStart<'_>,
-    allocate_id: &mut impl FnMut() -> FyreNodeId,
-    position: u64,
-) -> Result<ParseFrame, VmlParseError> {
-    let tag = e.name().as_ref().to_owned();
-    let mut attributes = BTreeMap::new();
-
-    for attr_res in e.attributes() {
-        let attr = attr_res.map_err(|err| VmlParseError::XmlError {
-            detail: err.to_string(),
-            position,
-        })?;
-        let key = attr.key.as_ref().to_owned();
-        let value = attr
-            .normalized_value(XmlVersion::default())
-            .map_err(|err| VmlParseError::XmlError {
-                detail: err.to_string(),
-                position,
-            })?
-            .into_owned();
-        attributes.insert(key, value);
+fn classify_ffi_error(vml: &str, err: ffi::VmlFfiError) -> VmlParseError {
+    if err.message.contains("Empty VML") {
+        return VmlParseError::EmptyInput;
+    }
+    if err.message.contains("security violation") {
+        return VmlParseError::DisallowedDtd {
+            line: err.line.max(1) as usize,
+            column: err.col.max(1) as usize,
+            detail: err.message,
+        };
+    }
+    if err.message.contains("nesting depth limit") {
+        return VmlParseError::MaxDepthExceeded {
+            limit: MAX_VML_NESTING_DEPTH,
+        };
     }
 
-    let inline_style = attributes.get("style").cloned();
-    let control_state = infer_control_state(&tag, &attributes);
-    let interaction_states = infer_interaction_states(&attributes, control_state.as_ref());
-
-    Ok(ParseFrame {
-        id: allocate_id(),
-        tag,
-        attributes,
-        inline_style,
-        control_state,
-        interaction_states,
-        children: Vec::new(),
-        text_buf: String::new(),
-    })
-}
-
-fn flush_text_into_parent(
-    stack: &mut [ParseFrame],
-    allocate_id: &mut impl FnMut() -> FyreNodeId,
-) {
-    let Some(parent) = stack.last_mut() else {
-        return;
-    };
-    if parent.text_buf.is_empty() {
-        return;
-    }
-    let raw = std::mem::take(&mut parent.text_buf);
-    let preserve_all_whitespace = matches!(
-        parent.tag.as_str(),
-        "Text"
-            | "Paragraph"
-            | "Span"
-            | "Line"
-            | "Code"
-            | "Pre"
-            | "Label"
-            | "Button"
-            | "Badge"
-            | "Heading"
-            | "ListItem"
-            | "Cell"
-            | "TextInput"
-            | "TextArea"
-            | "Input"
-            | "SearchBar"
-            | "style"
-            | "title"
-            | "script"
-    );
-
-    if !preserve_all_whitespace && raw.trim().is_empty() && raw.contains('\n') {
-        return;
+    // Distinguish comment-only input (`MissingRootElement`) and unclosed opening tag (`UnclosedTag`)
+    // from general XML syntax/entity errors.
+    if err.message.contains("Malformed XML") {
+        let stripped = strip_xml_prolog_and_comments(vml);
+        if stripped.is_empty() {
+            return VmlParseError::MissingRootElement;
+        }
+        if let Some(unclosed) = find_unclosed_root_tag(stripped) {
+            return VmlParseError::UnclosedTag { tag: unclosed };
+        }
     }
 
-    parent.children.push(FyreSubtreeNode::text(allocate_id(), raw));
-}
-
-fn resolve_safe_general_ref(
-    r: &quick_xml::events::BytesRef<'_>,
-    position: u64,
-) -> Result<String, VmlParseError> {
-    if let Some(ch) = r.resolve_char_ref().map_err(|err| VmlParseError::XmlError {
-        detail: err.to_string(),
-        position,
-    })? {
-        return Ok(ch.to_string());
-    }
-
-    match r.as_ref() {
-        "amp" => Ok("&".to_owned()),
-        "lt" => Ok("<".to_owned()),
-        "gt" => Ok(">".to_owned()),
-        "quot" => Ok("\"".to_owned()),
-        "apos" => Ok("'".to_owned()),
-        other => Err(VmlParseError::XmlError {
-            detail: format!("Disallowed or unknown XML entity reference '&{other};'"),
-            position,
-        }),
+    let pos = line_col_to_byte_offset(vml, err.line, err.col);
+    VmlParseError::XmlError {
+        detail: err.message,
+        position: pos,
     }
 }
 
-fn extract_head_metadata(
+fn strip_xml_prolog_and_comments(vml: &str) -> &str {
+    let mut s = vml.strip_prefix('\u{FEFF}').unwrap_or(vml).trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return "";
+            };
+            s = rest[end + 3..].trim();
+        } else if let Some(rest) = s.strip_prefix("<?") {
+            let Some(end) = rest.find("?>") else {
+                return "";
+            };
+            s = rest[end + 2..].trim();
+        } else if s.len() >= 9 && s[..9].eq_ignore_ascii_case("<!doctype") {
+            let Some(end) = s.find('>') else {
+                return "";
+            };
+            s = s[end + 1..].trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn find_unclosed_root_tag(stripped: &str) -> Option<String> {
+    if !stripped.starts_with('<') || stripped.contains("</") {
+        return None;
+    }
+    let close_bracket = stripped.find('>')?;
+    let inside = stripped[1..close_bracket].trim();
+    if inside.ends_with('/') || inside.is_empty() {
+        return None;
+    }
+    let tag = inside
+        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+        .next()?;
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_owned())
+    }
+}
+
+fn line_col_to_byte_offset(src: &str, target_line: u32, target_col: u32) -> u64 {
+    let mut line = 1u32;
+    let mut col = 1u32;
+    for (idx, b) in src.bytes().enumerate() {
+        if line == target_line && col >= target_col {
+            return idx as u64;
+        }
+        if b == b'\n' {
+            if line == target_line {
+                return idx as u64;
+            }
+            line = line.saturating_add(1);
+            col = 1;
+        } else {
+            col = col.saturating_add(1);
+        }
+    }
+    src.len() as u64
+}
+
+/// Validates that any leading prolog `<!doctype ...>` targets `"ratatui+vml"` or `"vml"`,
+/// returning its normalized identifier. All DTD/XXE/ENTITY/ATTLIST/ELEMENT/NOTATION and post-prolog
+/// checks are enforced by `crane_vml_parse_ex`.
+fn extract_and_validate_ratatui_doctype(vml: &str) -> Result<Option<String>, VmlParseError> {
+    let s = vml.strip_prefix('\u{FEFF}').unwrap_or(vml);
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            advance_pos(bytes, &mut i, &mut line, &mut col);
+            continue;
+        }
+        if s[i..].starts_with("<?") {
+            let Some(end) = s[i + 2..].find("?>") else {
+                break;
+            };
+            let target = i + 2 + end + 2;
+            while i < target {
+                advance_pos(bytes, &mut i, &mut line, &mut col);
+            }
+            continue;
+        }
+        if s[i..].starts_with("<!--") {
+            let Some(end) = s[i + 4..].find("-->") else {
+                break;
+            };
+            let target = i + 4 + end + 3;
+            while i < target {
+                advance_pos(bytes, &mut i, &mut line, &mut col);
+            }
+            continue;
+        }
+        if s.len().saturating_sub(i) >= 9 && s[i..i + 9].eq_ignore_ascii_case("<!doctype") {
+            let start_line = line;
+            let start_col = col;
+            let Some(rel_gt) = s[i..].find('>') else {
+                return Err(VmlParseError::DisallowedDtd {
+                    line: start_line,
+                    column: start_col,
+                    detail: "Unterminated DOCTYPE declaration.".to_owned(),
+                });
+            };
+            let inner = s[i + 9..i + rel_gt].trim();
+            if inner.eq_ignore_ascii_case("ratatui+vml") {
+                return Ok(Some("ratatui+vml".to_owned()));
+            }
+            if inner.eq_ignore_ascii_case("vml") {
+                return Ok(Some("vml".to_owned()));
+            }
+            return Err(VmlParseError::DisallowedDtd {
+                line: start_line,
+                column: start_col,
+                detail: "Only a single safe leading <!doctype ratatui+vml> or <!doctype vml> without internal or external DTD subsets is permitted.".to_owned(),
+            });
+        }
+        break;
+    }
+
+    Ok(None)
+}
+
+fn advance_pos(bytes: &[u8], i: &mut usize, line: &mut usize, col: &mut usize) {
+    if bytes[*i] == b'\n' {
+        *line += 1;
+        *col = 1;
+    } else {
+        *col += 1;
+    }
+    *i += 1;
+}
+
+pub(crate) fn extract_head_metadata(
     head_node: &FyreSubtreeNode,
     head: &mut VmlHeadMetadata,
     diagnostics: &mut Vec<FyreDiagnostic>,
-    allocate_id: &mut impl FnMut() -> FyreNodeId,
+    next_id: &mut u64,
 ) {
     for child in &head_node.children {
         if child.kind != FyreNodeKind::Element {
@@ -533,7 +571,9 @@ fn extract_head_metadata(
                     diagnostics.push(
                         FyreDiagnostic::info(
                             "vml.template-unknown-name",
-                            format!("Ignoring unrecognized lifecycle <template name=\"{raw_name}\">."),
+                            format!(
+                                "Ignoring unrecognized lifecycle <template name=\"{raw_name}\">."
+                            ),
                         )
                         .with_node(child.id),
                     );
@@ -552,7 +592,9 @@ fn extract_head_metadata(
                 let root = if element_children.len() == 1 {
                     element_children.into_iter().next().expect("len == 1")
                 } else {
-                    FyreSubtreeNode::fragment(allocate_id(), child.children.clone())
+                    let id = FyreNodeId(*next_id);
+                    *next_id = next_id.saturating_add(1);
+                    FyreSubtreeNode::fragment(id, child.children.clone())
                 };
                 head.lifecycle_templates.push(FyreLifecycleTemplate {
                     kind,
@@ -562,213 +604,6 @@ fn extract_head_metadata(
             }
             _ => {}
         }
-    }
-}
-
-/// Scans the entire XML stream before handing off to `quick-xml`:
-/// - Strips an optional UTF-8 BOM.
-/// - Skips comments (`<!-- ... -->`), processing instructions (`<? ... ?>`), and CDATA sections.
-/// - Accepts at most ONE safe leading `<!doctype ratatui+vml>` or `<!doctype vml>` (case-insensitive)
-///   with no internal subset and no `SYSTEM`/`PUBLIC` external identifier.
-/// - Strictly rejects ANY other `<!...` markup declaration (`<!DOCTYPE ... [...]>`, `SYSTEM`, `PUBLIC`,
-///   `<!ENTITY>`, `<!ATTLIST>`, `<!ELEMENT>`, `<!NOTATION>`, wrong-dialect doctypes, or non-prolog doctypes).
-fn sanitize_prolog_and_reject_disallowed_dtd(
-    vml: &str,
-) -> Result<(String, Option<String>), VmlParseError> {
-    let without_bom = vml.strip_prefix('\u{FEFF}').unwrap_or(vml);
-    let bytes = without_bom.as_bytes();
-    let len = bytes.len();
-
-    let mut i = 0usize;
-    let mut line = 1usize;
-    let mut col = 1usize;
-    let mut in_prolog = true;
-    let mut safe_doctype: Option<(usize, usize, String)> = None;
-
-    while i < len {
-        if bytes[i] == b'<' {
-            // Processing instruction: <? ... ?>
-            if i + 1 < len && bytes[i + 1] == b'?' {
-                let start_line = line;
-                let start_col = col;
-                i += 2;
-                col += 2;
-                let mut closed = false;
-                while i < len {
-                    if bytes[i] == b'?' && i + 1 < len && bytes[i + 1] == b'>' {
-                        i += 2;
-                        col += 2;
-                        closed = true;
-                        break;
-                    }
-                    advance_byte(bytes, &mut i, &mut line, &mut col);
-                }
-                if !closed {
-                    return Err(VmlParseError::DisallowedDtd {
-                        line: start_line,
-                        column: start_col,
-                        detail: "Unterminated XML processing instruction.".to_owned(),
-                    });
-                }
-                continue;
-            }
-
-            // Comment: <!-- ... -->
-            if without_bom[i..].starts_with("<!--") {
-                let start_line = line;
-                let start_col = col;
-                i += 4;
-                col += 4;
-                let mut closed = false;
-                while i < len {
-                    if without_bom[i..].starts_with("-->") {
-                        i += 3;
-                        col += 3;
-                        closed = true;
-                        break;
-                    }
-                    advance_byte(bytes, &mut i, &mut line, &mut col);
-                }
-                if !closed {
-                    return Err(VmlParseError::DisallowedDtd {
-                        line: start_line,
-                        column: start_col,
-                        detail: "Unterminated XML comment.".to_owned(),
-                    });
-                }
-                continue;
-            }
-
-            // CDATA: <![CDATA[ ... ]]>
-            if without_bom[i..].starts_with("<![CDATA[") {
-                let start_line = line;
-                let start_col = col;
-                i += 9;
-                col += 9;
-                let mut closed = false;
-                while i < len {
-                    if without_bom[i..].starts_with("]]>") {
-                        i += 3;
-                        col += 3;
-                        closed = true;
-                        break;
-                    }
-                    advance_byte(bytes, &mut i, &mut line, &mut col);
-                }
-                if !closed {
-                    return Err(VmlParseError::DisallowedDtd {
-                        line: start_line,
-                        column: start_col,
-                        detail: "Unterminated CDATA section.".to_owned(),
-                    });
-                }
-                continue;
-            }
-
-            // Any markup declaration: <!DOCTYPE, <!ENTITY, <!ELEMENT, <!ATTLIST, <!NOTATION, etc.
-            if i + 1 < len && bytes[i + 1] == b'!' {
-                if in_prolog
-                    && safe_doctype.is_none()
-                    && let Some((end_idx, normalized_name)) =
-                        match_safe_ratatui_doctype(&without_bom[i..])
-                {
-                    let abs_end = i + end_idx;
-                    safe_doctype = Some((i, abs_end, normalized_name));
-                    while i < abs_end {
-                        advance_byte(bytes, &mut i, &mut line, &mut col);
-                    }
-                    continue;
-                }
-                return Err(VmlParseError::DisallowedDtd {
-                    line,
-                    column: col,
-                    detail: "Only a single safe leading <!doctype ratatui+vml> or <!doctype vml> without internal or external DTD subsets is permitted.".to_owned(),
-                });
-            }
-
-            // Opening element tag marks end of prolog.
-            if i + 1 < len && bytes[i + 1] != b'/' {
-                in_prolog = false;
-            }
-        }
-
-        advance_byte(bytes, &mut i, &mut line, &mut col);
-    }
-
-    let Some((start, end, normalized_doctype)) = safe_doctype else {
-        return Ok((without_bom.to_owned(), None));
-    };
-
-    let mut sanitized = String::with_capacity(without_bom.len());
-    sanitized.push_str(&without_bom[..start]);
-    for ch in without_bom[start..end].chars() {
-        if ch == '\n' || ch == '\r' {
-            sanitized.push(ch);
-        } else {
-            sanitized.push(' ');
-        }
-    }
-    sanitized.push_str(&without_bom[end..]);
-
-    Ok((sanitized, Some(normalized_doctype)))
-}
-
-fn advance_byte(bytes: &[u8], i: &mut usize, line: &mut usize, col: &mut usize) {
-    if bytes[*i] == b'\n' {
-        *line += 1;
-        *col = 1;
-    } else {
-        *col += 1;
-    }
-    *i += 1;
-}
-
-/// Matches ONLY `<!doctype <ws> (ratatui+vml | vml) <opt-ws> >` (case-insensitive) at the start of `slice`.
-/// Rejects internal subsets (`[...]`), `SYSTEM`, `PUBLIC`, comments, or any extra tokens.
-fn match_safe_ratatui_doctype(slice: &str) -> Option<(usize, String)> {
-    if slice.len() < 10 {
-        return None;
-    }
-    if !slice.get(..9)?.eq_ignore_ascii_case("<!doctype") {
-        return None;
-    }
-    let bytes = slice.as_bytes();
-    let mut pos = 9usize;
-
-    // Require at least one ASCII whitespace after `<!doctype`.
-    let ws_start = pos;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    if pos == ws_start {
-        return None;
-    }
-
-    // Read root target name up to whitespace or '>'.
-    let name_start = pos;
-    while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
-        if bytes[pos] == b'[' || bytes[pos] == b'<' || bytes[pos] == b'"' || bytes[pos] == b'\'' {
-            return None;
-        }
-        pos += 1;
-    }
-    let target_name = &slice[name_start..pos];
-    let normalized = if target_name.eq_ignore_ascii_case("ratatui+vml") {
-        "ratatui+vml".to_owned()
-    } else if target_name.eq_ignore_ascii_case("vml") {
-        "vml".to_owned()
-    } else {
-        return None;
-    };
-
-    // Allow only optional whitespace before closing '>'.
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    if pos < bytes.len() && bytes[pos] == b'>' {
-        Some((pos + 1, normalized))
-    } else {
-        None
     }
 }
 

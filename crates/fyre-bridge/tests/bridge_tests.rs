@@ -649,9 +649,16 @@ fn vss_var_billion_laughs_and_cycle_guards() {
             --b: var(--a, fallback_ok);
             fg(var(--a));
         }
+        Block#cycle_nofb {
+            --x: var(--y);
+            --y: var(--x);
+            fg(var(--x));
+        }
     "#;
-    let doc = LocalVmlParser::parse(r#"<VStack><Block id="bomb"/><Block id="cycle"/></VStack>"#)
-        .unwrap();
+    let doc = LocalVmlParser::parse(
+        r#"<VStack><Block id="bomb"/><Block id="cycle"/><Block id="cycle_nofb"/></VStack>"#,
+    )
+    .unwrap();
     let compiled = LocalVssEngine::compile(&[VssStylesheetSource::new(css)], FYRE_DIALECT, None);
     let res = LocalVssEngine::resolve(
         &doc.root,
@@ -660,16 +667,28 @@ fn vss_var_billion_laughs_and_cycle_guards() {
         &FyreDialectCapabilities::ratatui_default(),
     );
 
+    // Per VSS 1.0 §8.2, exceeding MAX_VAR_EXPANDED_BYTES (4096) drops the overflowing statement
+    // and emits a byte-budget diagnostic.
     let bomb = doc.root.find_by_attr_id("bomb").unwrap();
-    assert!(res.resolved_by_node[&bomb.id][0].len() <= MAX_VAR_EXPANDED_BYTES);
+    assert!(
+        res.resolved_by_node[&bomb.id]
+            .iter()
+            .all(|s| s.len() <= MAX_VAR_EXPANDED_BYTES)
+    );
+    assert!(res.resolved_by_node[&bomb.id].is_empty());
     assert!(
         res.diagnostics
             .iter()
             .any(|d| d.code == "vss.var-byte-budget-exceeded")
     );
 
+    // Cyclic custom property with fallback resolves cleanly to fallback.
     let cycle = doc.root.find_by_attr_id("cycle").unwrap();
     assert_eq!(res.resolved_by_node[&cycle.id], vec!["fg(fallback_ok)"]);
+
+    // Cyclic custom property without fallback drops the statement and emits `vss.var-cycle`.
+    let cycle_nofb = doc.root.find_by_attr_id("cycle_nofb").unwrap();
+    assert!(res.resolved_by_node[&cycle_nofb.id].is_empty());
     assert!(res.diagnostics.iter().any(|d| d.code == "vss.var-cycle"));
 }
 
@@ -1618,4 +1637,21 @@ fn profile_detect_from_env_populates_valid_ratatui_profile() {
     assert!(header.starts_with(VML_MEDIA_TYPE));
     let reparsed = parse_accept_header(&header).expect("detected profile must round-trip");
     assert_eq!(reparsed, p);
+}
+
+#[test]
+fn vml_serialize_round_trips_and_crane_mock_version_is_non_empty() {
+    assert!(!fyre_bridge::crane_mock_version().is_empty());
+
+    let doc = LocalVmlParser::parse(
+        r#"<VStack id="root" gap="1"><Block title="Hello &amp; World"><Text>Hi</Text></Block></VStack>"#,
+    )
+    .expect("valid VML");
+    let serialized = LocalVmlParser::serialize(&doc.root).expect("serialize should succeed");
+    let reparsed = LocalVmlParser::parse(&serialized).expect("serialized VML must reparse");
+    assert_eq!(reparsed.root.tag, "VStack");
+    assert_eq!(reparsed.root.attr("id"), Some("root"));
+    assert_eq!(reparsed.root.attr("gap"), Some("1"));
+    assert_eq!(reparsed.root.children[0].attr("title"), Some("Hello & World"));
+    assert_eq!(reparsed.root.children[0].text_content(), "Hi");
 }

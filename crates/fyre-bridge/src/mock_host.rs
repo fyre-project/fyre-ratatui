@@ -1,45 +1,49 @@
-//! Synchronous, channel-based [`FyreHost`] trait and [`LocalVmlMockHost`] for Ratatui's event loop.
+//! Synchronous, channel-based [`FyreHost`] trait and [`LocalVmlMockHost`] for Ratatui's event loop,
+//! backed by the shared Zig `crane-mock` stateful host (`crane_mock_host_t`).
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::c_void;
+use std::ptr;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
+use crate::ffi::{
+    self, CRANE_EVENT_CONNECTION_STATE, CRANE_EVENT_CONSOLE, CRANE_EVENT_DIALOG_REQUEST,
+    CRANE_EVENT_FONT_FACE, CRANE_EVENT_NAVIGATION, CRANE_EVENT_NAVIGATION_FAILURE,
+    CRANE_EVENT_RENDER_COMMIT, CRANE_HOST_MODE_LOCAL_VML, CRANE_MOCK_OK, CRANE_QUERY_TAB_HISTORY,
+    CRANE_QUERY_TAB_TREE, CraneBytes, CraneMockHost, CraneMockHostOptions, CraneOwnedBytes,
+    OwnedBytes,
+};
 use crate::profile::FyreClientProfile;
 use crate::types::{
-    FyreConnectionState, FyreControlState, FyreDiagnostic, FyreDialogKind, FyreDialogRequest,
-    FyreDialogResponse, FyreInputEvent, FyreInteractionStates, FyreLifecyclePresentation,
-    FyreLifecycleTemplate, FyreLifecycleTemplateKind, FyreLifecycleTemplateStore,
-    FyreLifecycleTemplateTier, FyreNavigationEvent, FyreNodeId, FyreNodeKind, FyreSubtreeNode,
-    FyreTabId, RenderCommit, RenderOp,
+    FyreConnectionState, FyreDiagnostic, FyreDialogKind, FyreDialogRequest, FyreDialogResponse,
+    FyreInputEvent, FyreInteractionStates, FyreLifecyclePresentation, FyreLifecycleTemplate,
+    FyreLifecycleTemplateKind, FyreLifecycleTemplateStore, FyreLifecycleTemplateTier,
+    FyreNavigationEvent, FyreNodeId, FyreNodeKind, FyreSubtreeNode, FyreTabId, RenderCommit,
+    RenderOp,
 };
-use crate::vml_parser::{LocalVmlParser, infer_interaction_states, parse_bool_attr};
+use crate::vml_parser::{VmlHeadMetadata, extract_head_metadata};
 use crate::vss::{
-    FyreDialectCapabilities, LocalVssEngine, VssCompiledStylesheetSet, VssLoadedStylesheet,
-    VssStylesheetSource,
+    FyreDialectCapabilities, LocalVssEngine, LocalVssParser, SignatureProbe,
+    VssCompiledStylesheetSet, VssRuleStatement, normalize_ratatui_vss,
 };
-use crate::{VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
+use crate::wire::{
+    WireClientProfile, WireControlState, WireDialogRequest, WireDialogResponse, WireInputEvent,
+    WireNavigationEvent, WireNavigationFailure, WireNodeKind, WireReader, WireRenderCommit,
+    WireRenderOp, WireSubtreeNode, WireTabHistory, WireWriter, encode_client_profile,
+    encode_ops_list, fyre_states_to_zig_bits,
+};
+use crate::{FYRE_DIALECT, VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
 
 /// Unified host event delivered over [`FyreHost::subscribe_events`] for Ratatui event loops.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FyreHostEvent {
-    /// An atomic DOM/style commit was produced for a tab.
     Commit(RenderCommit),
-    /// A navigation lifecycle event occurred.
     Navigation(FyreNavigationEvent),
-    /// A modal dialog was requested by the host.
     DialogRequested(FyreDialogRequest),
-    /// A tab's connection state transitioned.
-    ConnectionChanged {
-        /// Target tab ID.
-        tab_id: FyreTabId,
-        /// Updated connection state.
-        state: FyreConnectionState,
-    },
-    /// A lifecycle template became active (overlay or replace) or cleared (`None`).
+    ConnectionChanged { tab_id: FyreTabId, state: FyreConnectionState },
     LifecycleTemplateChanged {
-        /// Target tab ID.
         tab_id: FyreTabId,
-        /// Active lifecycle template and tier, if any.
         active: Option<(FyreLifecycleTemplate, FyreLifecycleTemplateTier)>,
     },
 }
@@ -47,111 +51,47 @@ pub enum FyreHostEvent {
 /// Response returned by a registered route handler in [`LocalVmlMockHost`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FyreRouteResponse {
-    /// Successful VML document or fragment response (HTTP 200).
-    Ok {
-        /// MIME content type (defaults to `text/ratatui+vml`).
-        content_type: String,
-        /// VML document or fragment body.
-        body: String,
-    },
-    /// HTTP 404 Not Found.
-    NotFound {
-        /// Optional human-readable error message.
-        message: String,
-    },
-    /// HTTP 503 Service Unavailable.
-    ServiceUnavailable {
-        /// Human-readable error message.
-        message: String,
-    },
-    /// Arbitrary HTTP error status.
-    HttpError {
-        /// HTTP status code (e.g., `500`, `502`, `503`).
-        status_code: u16,
-        /// Human-readable error message.
-        message: String,
-    },
+    Ok { content_type: String, body: String },
+    NotFound { message: String },
+    ServiceUnavailable { message: String },
+    HttpError { status_code: u16, message: String },
 }
 
 impl FyreRouteResponse {
-    /// Constructs a `200 OK` `text/ratatui+vml` response.
     #[must_use]
     pub fn vml(body: impl Into<String>) -> Self {
-        Self::Ok {
-            content_type: VML_MEDIA_TYPE.to_owned(),
-            body: body.into(),
-        }
+        Self::Ok { content_type: VML_MEDIA_TYPE.to_owned(), body: body.into() }
     }
 
-    /// Constructs a `404 Not Found` response.
     #[must_use]
     pub fn not_found(message: impl Into<String>) -> Self {
-        Self::NotFound {
-            message: message.into(),
-        }
+        Self::NotFound { message: message.into() }
     }
 
-    /// Constructs a `503 Service Unavailable` response.
     #[must_use]
     pub fn service_unavailable(message: impl Into<String>) -> Self {
-        Self::ServiceUnavailable {
-            message: message.into(),
-        }
+        Self::ServiceUnavailable { message: message.into() }
     }
 }
 
 /// Synchronous, channel-friendly Fyre engine host contract designed for Ratatui's event loop.
 pub trait FyreHost {
-    /// Creates a new browser tab and optionally navigates immediately to `initial_url`.
     fn create_tab(&mut self, initial_url: Option<&str>) -> FyreTabId;
-
-    /// Closes a tab and releases its DOM, history, and compiled stylesheet state.
     fn close_tab(&mut self, tab_id: FyreTabId);
-
-    /// Navigates `tab_id` to `url`.
     fn navigate(&mut self, tab_id: FyreTabId, url: &str);
-
-    /// Navigates backward in `tab_id`'s history stack. Returns `true` if navigation occurred.
     fn go_back(&mut self, tab_id: FyreTabId) -> bool;
-
-    /// Navigates forward in `tab_id`'s history stack. Returns `true` if navigation occurred.
     fn go_forward(&mut self, tab_id: FyreTabId) -> bool;
-
-    /// Reloads the current URL of `tab_id`.
     fn reload(&mut self, tab_id: FyreTabId);
-
-    /// Pops `tab_id`'s history stack back to its root entry (`index 0`). Returns `true` if popped.
     fn pop_to_root(&mut self, tab_id: FyreTabId) -> bool;
-
-    /// Dispatches a user input event into `tab_id`.
     fn dispatch_input(&mut self, tab_id: FyreTabId, event: FyreInputEvent);
-
-    /// Resolves a pending modal dialog request with `response`. Returns `true` if found.
     fn respond_dialog(&mut self, request_id: u64, response: FyreDialogResponse) -> bool;
-
-    /// Synchronizes the terminal client profile (e.g., on resize or dark/light toggle),
-    /// re-evaluating `@media` VSS rules across all open tabs.
     fn sync_client_profile(&mut self, profile: FyreClientProfile);
-
-    /// Returns the currently active [`FyreClientProfile`].
     fn client_profile(&self) -> &FyreClientProfile;
-
-    /// Returns an immutable clone of the current live DOM tree for `tab_id`.
     fn node_snapshot(&self, tab_id: FyreTabId) -> Option<FyreSubtreeNode>;
-
-    /// Returns the current [`FyreConnectionState`] for `tab_id`.
     fn connection_state(&self, tab_id: FyreTabId) -> Option<FyreConnectionState>;
-
-    /// Returns all currently pending modal dialog requests.
     fn pending_dialogs(&self) -> Vec<FyreDialogRequest>;
-
-    /// Returns a reference to the VML §5 4-tier lifecycle template store.
     fn lifecycle_templates(&self) -> &FyreLifecycleTemplateStore;
-
-    /// Subscribes to atomic [`RenderCommit`]s emitted across all tabs.
     fn subscribe_commits(&mut self) -> Receiver<RenderCommit>;
-
-    /// Subscribes to all [`FyreHostEvent`]s emitted across all tabs.
     fn subscribe_events(&mut self) -> Receiver<FyreHostEvent>;
 }
 
@@ -162,46 +102,169 @@ type DialogCallback = Box<dyn FnMut(&mut LocalVmlMockHost, u64, &FyreDialogRespo
 #[derive(Debug, Clone)]
 struct RegisteredStylesheet {
     content_type: String,
-    body: String,
+    normalized_body: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistoryMode {
-    Push,
-    ReplaceCurrent,
-    Traverse(usize),
-    PopToRoot,
+#[derive(Debug, Clone)]
+enum DynamicRouteOutcome {
+    Ok { url: String, preprocessed_vml: String },
+    Error { status_code: u16, message: String },
 }
 
-struct TabState {
+struct RawZigEvent {
+    kind: u32,
+    tab_id: u64,
+    payload: Vec<u8>,
+}
+
+struct EventSink {
+    events: Mutex<VecDeque<RawZigEvent>>,
+}
+
+impl EventSink {
+    fn new() -> Self {
+        Self { events: Mutex::new(VecDeque::new()) }
+    }
+
+    fn drain(&self) -> Vec<RawZigEvent> {
+        self.events.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+    }
+}
+
+struct DynamicRouteCtx {
+    handler: RouteHandler,
+    outcome_sink: Arc<Mutex<Option<DynamicRouteOutcome>>>,
+}
+
+struct ProbeCtx {
+    probe: SignatureProbe,
+}
+
+/// Safe RAII wrapper around Zig's `*mut CraneMockHost`.
+struct CraneHostHandle(*mut CraneMockHost);
+
+// SAFETY: `crane_mock_host_t` is internally mutex-synchronized in Zig (`src/mock_host.zig`).
+unsafe impl Send for CraneHostHandle {}
+unsafe impl Sync for CraneHostHandle {}
+
+impl Drop for CraneHostHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Clear callback delegate before destroying host so no callback can fire
+            // during or after `EventSink` teardown.
+            unsafe {
+                ffi::crane_mock_host_set_delegate(self.0, None, ptr::null_mut());
+                ffi::crane_mock_host_destroy(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+unsafe extern "C" fn zig_event_trampoline(
+    ctx: *mut c_void,
+    kind: u32,
+    tab_id: u64,
+    payload: CraneBytes,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` points to `LocalVmlMockHost::event_sink` which outlives `handle` via drop order.
+    let sink = unsafe { &*(ctx.cast::<EventSink>()) };
+    let bytes = unsafe { payload.as_slice() };
+    if let Ok(mut queue) = sink.events.lock() {
+        queue.push_back(RawZigEvent { kind, tab_id, payload: bytes.to_vec() });
+    }
+}
+
+unsafe extern "C" fn zig_dynamic_route_trampoline(
+    ctx: *mut c_void,
+    url: CraneBytes,
+    _accept_header: CraneBytes,
+    parsed_profile_wire: CraneBytes,
+) -> CraneOwnedBytes {
+    if ctx.is_null() {
+        return CraneOwnedBytes::empty();
+    }
+    // SAFETY: `ctx` is a live `DynamicRouteCtx` freed only by `destroy_dynamic_route_ctx`.
+    let route_ctx = unsafe { &*(ctx.cast::<DynamicRouteCtx>()) };
+    let url_str = String::from_utf8_lossy(unsafe { url.as_slice() }).into_owned();
+    let profile = WireReader::new(unsafe { parsed_profile_wire.as_slice() })
+        .read_client_profile()
+        .map(|w| FyreClientProfile::from_wire_profile(&w))
+        .unwrap_or_default();
+
+    let (outcome, ret) = match (route_ctx.handler)(&profile) {
+        FyreRouteResponse::Ok { body, .. } => {
+            let preprocessed = preprocess_vml_for_zig(&body);
+            let bytes = ffi::alloc_crane_bytes(preprocessed.as_bytes());
+            (DynamicRouteOutcome::Ok { url: url_str, preprocessed_vml: preprocessed }, bytes)
+        }
+        FyreRouteResponse::NotFound { message } => {
+            (DynamicRouteOutcome::Error { status_code: 404, message }, CraneOwnedBytes::empty())
+        }
+        FyreRouteResponse::ServiceUnavailable { message } => {
+            (DynamicRouteOutcome::Error { status_code: 503, message }, CraneOwnedBytes::empty())
+        }
+        FyreRouteResponse::HttpError { status_code, message } => {
+            (DynamicRouteOutcome::Error { status_code, message }, CraneOwnedBytes::empty())
+        }
+    };
+    if let Ok(mut guard) = route_ctx.outcome_sink.lock() {
+        *guard = Some(outcome);
+    }
+    ret
+}
+
+unsafe extern "C" fn destroy_dynamic_route_ctx(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` was allocated via `Box::into_raw(Box::new(DynamicRouteCtx { ... }))`.
+        unsafe { drop(Box::from_raw(ctx.cast::<DynamicRouteCtx>())) };
+    }
+}
+
+unsafe extern "C" fn zig_probe_trampoline(ctx: *mut c_void, stmt: CraneBytes) -> bool {
+    if ctx.is_null() {
+        return false;
+    }
+    // SAFETY: `ctx` is a live `ProbeCtx` freed only by `destroy_probe_ctx`.
+    let probe_ctx = unsafe { &*(ctx.cast::<ProbeCtx>()) };
+    std::str::from_utf8(unsafe { stmt.as_slice() }).is_ok_and(|t| (probe_ctx.probe)(t))
+}
+
+unsafe extern "C" fn destroy_probe_ctx(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` was allocated via `Box::into_raw(Box::new(ProbeCtx { ... }))`.
+        unsafe { drop(Box::from_raw(ctx.cast::<ProbeCtx>())) };
+    }
+}
+
+struct TabMeta {
     revision: u64,
-    next_node_id: u64,
-    root: Option<FyreSubtreeNode>,
     staged_nodes: BTreeMap<FyreNodeId, FyreSubtreeNode>,
-    compiled_styles: VssCompiledStylesheetSet,
     resolved_styles: BTreeMap<FyreNodeId, Vec<String>>,
     history: Vec<String>,
     history_index: Option<usize>,
     last_requested_url: Option<String>,
     connection_state: FyreConnectionState,
     active_lifecycle: Option<(FyreLifecycleTemplate, FyreLifecycleTemplateTier)>,
+    lifecycle_override_root: Option<FyreSubtreeNode>,
     last_commit: Option<RenderCommit>,
 }
 
-impl TabState {
+impl TabMeta {
     fn new() -> Self {
         Self {
             revision: 0,
-            next_node_id: 1,
-            root: None,
             staged_nodes: BTreeMap::new(),
-            compiled_styles: VssCompiledStylesheetSet::default(),
             resolved_styles: BTreeMap::new(),
             history: Vec::new(),
             history_index: None,
             last_requested_url: None,
             connection_state: FyreConnectionState::Connecting,
             active_lifecycle: None,
+            lifecycle_override_root: None,
             last_commit: None,
         }
     }
@@ -218,26 +281,25 @@ impl TabState {
     }
 
     fn can_go_forward(&self) -> bool {
-        self.history_index
-            .is_some_and(|idx| idx + 1 < self.history.len())
+        self.history_index.is_some_and(|idx| idx + 1 < self.history.len())
     }
 }
 
-/// Full local VML 2.0 + VSS 1.0 mock host supporting route handlers, stylesheets, PWA offline
-/// caching, simulated HTTP faults, 4-tier lifecycle templates, per-tab history, dialogs, and
-/// atomic `emit_ops` with automatic incremental VSS cascade re-evaluation.
+/// Full local VML 2.0 + VSS 1.0 mock host backed by the shared Zig `crane-mock` engine.
 pub struct LocalVmlMockHost {
+    /// Declared before `event_sink` so `CraneHostHandle::drop` runs before `event_sink` is freed.
+    handle: CraneHostHandle,
+    event_sink: Box<EventSink>,
+    outcome_sink: Arc<Mutex<Option<DynamicRouteOutcome>>>,
     profile: FyreClientProfile,
     capabilities: FyreDialectCapabilities,
     lifecycle_store: FyreLifecycleTemplateStore,
-    next_tab_id: u64,
     next_dialog_id: u64,
-    tabs: BTreeMap<FyreTabId, TabState>,
-    routes: BTreeMap<String, RouteHandler>,
+    tabs: BTreeMap<FyreTabId, TabMeta>,
+    static_route_vml: BTreeMap<String, String>,
+    dynamic_routes: BTreeMap<String, RouteHandler>,
     stylesheets: BTreeMap<String, RegisteredStylesheet>,
-    cached_routes: BTreeMap<String, String>,
-    cached_stylesheets: BTreeMap<String, RegisteredStylesheet>,
-    simulated_offline: bool,
+    cached_routes: HashSet<String>,
     simulated_route_status: BTreeMap<String, u16>,
     global_simulated_status: Option<u16>,
     pending_dialogs: BTreeMap<u64, FyreDialogRequest>,
@@ -254,21 +316,39 @@ impl Default for LocalVmlMockHost {
 }
 
 impl LocalVmlMockHost {
-    /// Creates a new [`LocalVmlMockHost`] initialized with `profile`.
+    /// Creates a new [`LocalVmlMockHost`] initialized with `profile` and backed by `crane-mock`.
     #[must_use]
     pub fn new(profile: FyreClientProfile) -> Self {
-        Self {
-            profile,
-            capabilities: FyreDialectCapabilities::ratatui_default(),
+        let event_sink = Box::new(EventSink::new());
+        let sink_ptr: *mut c_void = (&*event_sink as *const EventSink).cast_mut().cast();
+        let opts = CraneMockHostOptions {
+            struct_size: u32::try_from(std::mem::size_of::<CraneMockHostOptions>())
+                .expect("options struct fits in u32"),
+            mode: CRANE_HOST_MODE_LOCAL_VML,
+            dialect: CraneBytes::from_str(FYRE_DIALECT),
+            on_event: Some(zig_event_trampoline),
+            event_ctx: sink_ptr,
+        };
+        // SAFETY: `opts` is valid for the call and `event_sink` outlives `handle`.
+        let raw_host = unsafe { ffi::crane_mock_host_create(&opts) };
+        assert!(!raw_host.is_null(), "crane_mock_host_create returned NULL");
+        // SAFETY: `raw_host` is a newly created valid `CraneMockHost`.
+        unsafe { let _ = ffi::crane_mock_host_start(raw_host); }
+
+        let capabilities = FyreDialectCapabilities::ratatui_default();
+        let host = Self {
+            handle: CraneHostHandle(raw_host),
+            event_sink,
+            outcome_sink: Arc::new(Mutex::new(None)),
+            profile: profile.clone(),
+            capabilities: capabilities.clone(),
             lifecycle_store: FyreLifecycleTemplateStore::new(),
-            next_tab_id: 1,
             next_dialog_id: 1,
             tabs: BTreeMap::new(),
-            routes: BTreeMap::new(),
+            static_route_vml: BTreeMap::new(),
+            dynamic_routes: BTreeMap::new(),
             stylesheets: BTreeMap::new(),
-            cached_routes: BTreeMap::new(),
-            cached_stylesheets: BTreeMap::new(),
-            simulated_offline: false,
+            cached_routes: HashSet::new(),
             simulated_route_status: BTreeMap::new(),
             global_simulated_status: None,
             pending_dialogs: BTreeMap::new(),
@@ -276,51 +356,94 @@ impl LocalVmlMockHost {
             event_subscribers: Vec::new(),
             input_callbacks: Vec::new(),
             dialog_callbacks: Vec::new(),
-        }
+        };
+        host.push_profile_to_zig(&profile);
+        host.push_capabilities_to_zig(&capabilities);
+        let _ = host.event_sink.drain();
+        host
     }
 
-    /// Registers a dynamic route handler receiving the current [`FyreClientProfile`].
     pub fn register_route<F>(&mut self, path: impl Into<String>, handler: F)
     where
         F: Fn(&FyreClientProfile) -> FyreRouteResponse + Send + Sync + 'static,
     {
-        self.routes.insert(path.into(), Arc::new(handler));
+        let key = path.into();
+        let arc_handler: RouteHandler = Arc::new(handler);
+        self.static_route_vml.remove(&key);
+        self.dynamic_routes.insert(key.clone(), Arc::clone(&arc_handler));
+        let ctx = Box::into_raw(Box::new(DynamicRouteCtx {
+            handler: arc_handler,
+            outcome_sink: Arc::clone(&self.outcome_sink),
+        }));
+        // SAFETY: `destroy_dynamic_route_ctx` frees `ctx` on eviction or host destruction.
+        let status = unsafe {
+            ffi::crane_mock_host_register_dynamic_route(
+                self.handle.0,
+                CraneBytes::from_str(&key),
+                Some(zig_dynamic_route_trampoline),
+                ctx.cast::<c_void>(),
+                Some(destroy_dynamic_route_ctx),
+                false,
+            )
+        };
+        if status != CRANE_MOCK_OK {
+            // SAFETY: Registration failed before Zig took ownership of `ctx`.
+            unsafe { destroy_dynamic_route_ctx(ctx.cast::<c_void>()) };
+        }
     }
 
-    /// Registers a static `text/ratatui+vml` route returning `vml`.
     pub fn register_static_route(&mut self, path: impl Into<String>, vml: impl Into<String>) {
-        let body = vml.into();
-        self.register_route(path, move |_| FyreRouteResponse::vml(body.clone()));
+        let key = path.into();
+        let preprocessed = preprocess_vml_for_zig(&vml.into());
+        self.dynamic_routes.remove(&key);
+        self.static_route_vml.insert(key.clone(), preprocessed.clone());
+        // SAFETY: `self.handle.0` and string slices are valid for the call.
+        unsafe {
+            let _ = ffi::crane_mock_host_register_route(
+                self.handle.0,
+                CraneBytes::from_str(&key),
+                CraneBytes::from_str(&preprocessed),
+                false,
+            );
+        }
     }
 
-    /// Registers a stylesheet served at `path` with the given `content_type` and VSS `body`.
     pub fn register_stylesheet(
         &mut self,
         path: impl Into<String>,
         content_type: impl Into<String>,
         body: impl Into<String>,
     ) {
+        let (key, ct, normalized) = (path.into(), content_type.into(), normalize_ratatui_vss(&body.into()));
         self.stylesheets.insert(
-            path.into(),
-            RegisteredStylesheet {
-                content_type: content_type.into(),
-                body: body.into(),
-            },
+            key.clone(),
+            RegisteredStylesheet { content_type: ct.clone(), normalized_body: normalized.clone() },
         );
+        // SAFETY: Register in both online and offline stylesheet maps for PWA support.
+        unsafe {
+            for cached in [false, true] {
+                let _ = ffi::crane_mock_host_register_stylesheet(
+                    self.handle.0,
+                    CraneBytes::from_str(&key),
+                    CraneBytes::from_str(&ct),
+                    CraneBytes::from_str(&normalized),
+                    cached,
+                );
+            }
+        }
     }
 
-    /// Enables or disables offline mode simulation.
     pub fn set_simulated_offline(&mut self, offline: bool) {
-        self.simulated_offline = offline;
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_set_simulated_offline(self.handle.0, offline) };
     }
 
-    /// Returns `true` if offline mode simulation is currently active.
     #[must_use]
-    pub const fn is_simulated_offline(&self) -> bool {
-        self.simulated_offline
+    pub fn is_simulated_offline(&self) -> bool {
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_is_simulated_offline(self.handle.0) }
     }
 
-    /// Simulates a specific HTTP status error (e.g., `Some(503)` or `Some(404)`) on `path`.
     pub fn set_simulated_status(&mut self, path: impl Into<String>, status_code: Option<u16>) {
         let key = path.into();
         if let Some(code) = status_code {
@@ -330,44 +453,57 @@ impl LocalVmlMockHost {
         }
     }
 
-    /// Simulates a global HTTP status error (e.g., `Some(503)`) across all routes.
     pub fn set_global_simulated_status(&mut self, status_code: Option<u16>) {
         self.global_simulated_status = status_code;
     }
 
-    /// Explicitly populates the PWA offline cache for `path` with `vml`.
     pub fn mark_cached_route(&mut self, path: impl Into<String>, vml: impl Into<String>) {
-        self.cached_routes.insert(path.into(), vml.into());
+        let key = path.into();
+        let preprocessed = preprocess_vml_for_zig(&vml.into());
+        self.cached_routes.insert(key.clone());
+        // SAFETY: `self.handle.0` and slices are valid.
+        unsafe {
+            let _ = ffi::crane_mock_host_register_route(
+                self.handle.0,
+                CraneBytes::from_str(&key),
+                CraneBytes::from_str(&preprocessed),
+                true,
+            );
+        }
     }
 
-    /// Returns `true` if `path` is currently present in the PWA offline cache.
     #[must_use]
     pub fn is_route_cached(&self, path: &str) -> bool {
-        self.cached_routes.contains_key(path)
+        self.cached_routes.contains(path)
     }
 
-    /// Clears all cached PWA routes and cached stylesheets.
     pub fn clear_cache(&mut self) {
         self.cached_routes.clear();
-        self.cached_stylesheets.clear();
+        for (path, sheet) in &self.stylesheets {
+            // SAFETY: Unregister then re-register online-only so offline lookup misses.
+            unsafe {
+                ffi::crane_mock_host_unregister_stylesheet(self.handle.0, CraneBytes::from_str(path));
+                let _ = ffi::crane_mock_host_register_stylesheet(
+                    self.handle.0,
+                    CraneBytes::from_str(path),
+                    CraneBytes::from_str(&sheet.content_type),
+                    CraneBytes::from_str(&sheet.normalized_body),
+                    false,
+                );
+            }
+        }
     }
 
-    /// Registers a Tier 3 application-bundled lifecycle template.
     pub fn set_app_bundled_template(&mut self, template: FyreLifecycleTemplate) {
         self.lifecycle_store.set_app_bundled_template(template);
     }
 
-    /// Updates the [`FyreDialectCapabilities`] used for `@supports (...)` queries and re-resolves
-    /// styles across all open tabs.
     pub fn set_dialect_capabilities(&mut self, capabilities: FyreDialectCapabilities) {
-        self.capabilities = capabilities;
-        let tab_ids: Vec<FyreTabId> = self.tabs.keys().copied().collect();
-        for tab_id in tab_ids {
-            self.re_resolve_tab_styles(tab_id);
-        }
+        self.capabilities = capabilities.clone();
+        self.push_capabilities_to_zig(&capabilities);
+        self.drain_and_dispatch_zig_events(None);
     }
 
-    /// Registers a callback invoked whenever an input event is dispatched to the host.
     pub fn on_input<F>(&mut self, callback: F)
     where
         F: FnMut(&mut Self, FyreTabId, &FyreInputEvent) + Send + 'static,
@@ -375,7 +511,6 @@ impl LocalVmlMockHost {
         self.input_callbacks.push(Box::new(callback));
     }
 
-    /// Registers a callback invoked whenever a modal dialog request receives a response.
     pub fn on_dialog_response<F>(&mut self, callback: F)
     where
         F: FnMut(&mut Self, u64, &FyreDialogResponse) + Send + 'static,
@@ -383,229 +518,286 @@ impl LocalVmlMockHost {
         self.dialog_callbacks.push(Box::new(callback));
     }
 
-    /// Requests a modal dialog for `tab_id`, stores it in pending dialogs, and notifies event
-    /// subscribers.
     pub fn request_dialog(&mut self, tab_id: FyreTabId, kind: FyreDialogKind) -> FyreDialogRequest {
         let id = self.next_dialog_id;
         self.next_dialog_id = self.next_dialog_id.saturating_add(1);
-        let req = FyreDialogRequest { id, tab_id, kind };
+        let req = FyreDialogRequest { id, tab_id, kind: kind.clone() };
         self.pending_dialogs.insert(id, req.clone());
+        let (wire_kind, message, default_text) = match kind {
+            FyreDialogKind::Alert(m) => (0u8, m, String::new()),
+            FyreDialogKind::Confirm(m) => (1u8, m, String::new()),
+            FyreDialogKind::Prompt { message, default_text } => (2u8, message, default_text),
+        };
+        let mut w = WireWriter::new();
+        w.write_dialog_request(&WireDialogRequest { id, tab_id: tab_id.0, kind: wire_kind, message, default_text });
+        let bytes = w.into_bytes();
+        // SAFETY: `self.handle.0` and wire bytes are valid for the call.
+        unsafe { ffi::crane_mock_host_emit_dialog(self.handle.0, CraneBytes::from_slice(&bytes)) };
+        let _ = self.event_sink.drain();
         self.broadcast_event(FyreHostEvent::DialogRequested(req.clone()));
         req
     }
 
-    /// Allocates the next fresh [`FyreNodeId`] for `tab_id`.
     #[must_use]
     pub fn allocate_node_id(&mut self, tab_id: FyreTabId) -> Option<FyreNodeId> {
-        let tab = self.tabs.get_mut(&tab_id)?;
-        let id = FyreNodeId(tab.next_node_id);
-        tab.next_node_id = tab.next_node_id.saturating_add(1);
-        Some(id)
+        if !self.tabs.contains_key(&tab_id) {
+            return None;
+        }
+        let mut base_id = 0u64;
+        // SAFETY: `self.handle.0` and stack out-pointer are valid.
+        let status = unsafe {
+            ffi::crane_mock_host_allocate_node_ids(self.handle.0, tab_id.0, 1, &mut base_id)
+        };
+        (status == CRANE_MOCK_OK && base_id > 0).then_some(FyreNodeId(base_id))
     }
 
-    /// Applies `ops` atomically to `tab_id`'s live DOM, automatically re-running `LocalVssEngine`
-    /// incrementally whenever DOM structure or attributes change, and emits a single atomic
-    /// [`RenderCommit`] to all subscribers.
+    /// Applies `ops` atomically to `tab_id`'s live DOM via `crane_mock_host_emit_ops`, merging
+    /// Zig's incremental VSS style diff into a single atomic [`RenderCommit`].
     pub fn emit_ops(&mut self, tab_id: FyreTabId, ops: Vec<RenderOp>) -> Option<RenderCommit> {
-        let profile = self.profile.clone();
-        let capabilities = self.capabilities.clone();
+        if !self.tabs.contains_key(&tab_id) {
+            return None;
+        }
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.lifecycle_override_root = None;
+        }
+
+        let current_tree = self.query_tab_tree_raw(tab_id);
+        let mut removed_styled_ids: Vec<FyreNodeId> = Vec::new();
+        let mut wire_ops: Vec<WireRenderOp> = Vec::with_capacity(ops.len());
+        let mut touched_inline_styles: Vec<(FyreNodeId, Option<String>)> = Vec::new();
+        let mut has_replace_root = false;
+
+        for op in &ops {
+            match op {
+                RenderOp::ReplaceRoot { root } => {
+                    has_replace_root = true;
+                    if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        tab.staged_nodes.clear();
+                        tab.resolved_styles.clear();
+                    }
+                    let mut wire_node = WireSubtreeNode::from_fyre(root);
+                    normalize_wire_node_inline_styles(&mut wire_node);
+                    wire_ops.push(WireRenderOp::ResetDocument(wire_node));
+                }
+                RenderOp::CreateNode { node } => {
+                    if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        tab.staged_nodes.insert(node.id, node.clone());
+                    }
+                }
+                RenderOp::InsertChild { parent_id, child_id, index } => {
+                    let child_node = self
+                        .tabs
+                        .get_mut(&tab_id)
+                        .and_then(|t| t.staged_nodes.remove(child_id))
+                        .or_else(|| {
+                            current_tree
+                                .as_ref()
+                                .and_then(|t| find_wire_node(t, child_id.0))
+                                .map(WireSubtreeNode::to_fyre)
+                        });
+                    if let Some(child) = child_node {
+                        let prev_sibling_id = current_tree
+                            .as_ref()
+                            .and_then(|t| find_wire_node(t, parent_id.0))
+                            .and_then(|p| {
+                                (*index > 0)
+                                    .then(|| (*index).min(p.children.len()).checked_sub(1))
+                                    .flatten()
+                                    .and_then(|idx| p.children.get(idx))
+                                    .map(|c| c.id)
+                            });
+                        let mut wire_child = WireSubtreeNode::from_fyre(&child);
+                        normalize_wire_node_inline_styles(&mut wire_child);
+                        wire_ops.push(WireRenderOp::InsertSubtree {
+                            parent_id: parent_id.0,
+                            previous_sibling_id: prev_sibling_id,
+                            node: wire_child,
+                        });
+                    }
+                }
+                RenderOp::RemoveNode { node_id } => {
+                    if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        tab.staged_nodes.remove(node_id);
+                    }
+                    if let Some(ref tree) = current_tree
+                        && let Some(target) = find_wire_node(tree, node_id.0)
+                    {
+                        collect_styled_ids_in_wire_subtree(target, &mut removed_styled_ids);
+                    }
+                    if self.tabs.get(&tab_id).is_some_and(|t| {
+                        t.resolved_styles.get(node_id).is_some_and(|s| !s.is_empty())
+                    }) && !removed_styled_ids.contains(node_id)
+                    {
+                        removed_styled_ids.push(*node_id);
+                    }
+                    wire_ops.push(WireRenderOp::RemoveNode(node_id.0));
+                }
+                RenderOp::SetAttribute { node_id, name, value } => {
+                    if let Some(staged) = self.tabs.get_mut(&tab_id).and_then(|t| t.staged_nodes.get_mut(node_id)) {
+                        staged.attributes.insert(name.clone(), value.clone());
+                        if name == "style" {
+                            staged.inline_style = Some(value.clone());
+                        }
+                        continue;
+                    }
+                    let val = if name == "style" {
+                        touched_inline_styles.push((*node_id, Some(value.clone())));
+                        normalize_ratatui_vss(value)
+                    } else {
+                        value.clone()
+                    };
+                    wire_ops.push(WireRenderOp::SetAttribute { node_id: node_id.0, name: name.clone(), value: val });
+                }
+                RenderOp::RemoveAttribute { node_id, name } => {
+                    if let Some(staged) = self.tabs.get_mut(&tab_id).and_then(|t| t.staged_nodes.get_mut(node_id)) {
+                        staged.attributes.remove(name);
+                        if name == "style" {
+                            staged.inline_style = None;
+                        }
+                        continue;
+                    }
+                    if name == "style" {
+                        touched_inline_styles.push((*node_id, None));
+                    }
+                    wire_ops.push(WireRenderOp::RemoveAttribute { node_id: node_id.0, name: name.clone() });
+                }
+                RenderOp::SetText { node_id, text } => {
+                    if let Some(staged) = self.tabs.get_mut(&tab_id).and_then(|t| t.staged_nodes.get_mut(node_id)) {
+                        staged.text.clone_from(text);
+                        continue;
+                    }
+                    wire_ops.push(WireRenderOp::SetText { node_id: node_id.0, text: text.clone() });
+                }
+                RenderOp::SetInternedStyles { .. } => {}
+                RenderOp::ClearStyles { node_id } => {
+                    if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        tab.resolved_styles.remove(node_id);
+                    }
+                    wire_ops.push(WireRenderOp::SetResolvedStyles { node_id: node_id.0, statements: None });
+                }
+            }
+        }
+
+        let _ = self.event_sink.drain();
+        if !wire_ops.is_empty() {
+            let ops_bytes = encode_ops_list(&wire_ops);
+            // SAFETY: `self.handle.0` and `ops_bytes` are valid for the call.
+            let _ = unsafe {
+                ffi::crane_mock_host_emit_ops(
+                    self.handle.0,
+                    tab_id.0,
+                    CraneBytes::from_slice(&ops_bytes),
+                    false,
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+        }
+
+        let mut style_table: Vec<String> = Vec::new();
+        let mut style_ops: Vec<RenderOp> = Vec::new();
+        let mut style_commit_seen = false;
+        for ev in self.event_sink.drain() {
+            if ev.kind == CRANE_EVENT_RENDER_COMMIT
+                && ev.tab_id == tab_id.0
+                && let Ok(wire_commit) = WireReader::new(&ev.payload).read_render_commit()
+                && !wire_commit.ops.is_empty()
+                && wire_commit.ops.iter().all(|o| {
+                    matches!(o, WireRenderOp::SetInternedStyles { .. } | WireRenderOp::SetResolvedStyles { .. })
+                })
+            {
+                style_commit_seen = true;
+                merge_wire_commit_ops(&wire_commit, false, &mut style_table, &mut style_ops, self.tabs.get_mut(&tab_id));
+            }
+        }
+
+        if !style_commit_seen && !touched_inline_styles.is_empty() {
+            let mut intern_map: HashMap<String, usize> =
+                style_table.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect();
+            for (nid, raw_opt) in touched_inline_styles {
+                let stmts: Vec<String> = raw_opt
+                    .as_deref()
+                    .map(|raw| {
+                        LocalVssParser::parse_inline_style(raw)
+                            .statements
+                            .into_iter()
+                            .filter_map(|st| match st {
+                                VssRuleStatement::Modifier(m) => Some(m),
+                                VssRuleStatement::Reset => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if stmts.is_empty() {
+                    style_ops.push(RenderOp::ClearStyles { node_id: nid });
+                    if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        tab.resolved_styles.remove(&nid);
+                    }
+                } else {
+                    let indices = stmts.iter().map(|s| intern_style(&mut style_table, &mut intern_map, s)).collect();
+                    style_ops.push(RenderOp::SetInternedStyles { node_id: nid, style_indices: indices });
+                    if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        tab.resolved_styles.insert(nid, stmts);
+                    }
+                }
+            }
+        }
+
+        for nid in removed_styled_ids {
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                tab.resolved_styles.remove(&nid);
+            }
+            if !style_ops.iter().any(|o| matches!(o, RenderOp::ClearStyles { node_id } if *node_id == nid)) {
+                style_ops.push(RenderOp::ClearStyles { node_id: nid });
+            }
+        }
+
+        let mut emitted_ops = ops;
+        if has_replace_root && let Some(fresh_root) = self.node_snapshot(tab_id) {
+            for op in &mut emitted_ops {
+                if let RenderOp::ReplaceRoot { root } = op {
+                    *root = fresh_root.clone();
+                }
+            }
+        }
+        emitted_ops.extend(style_ops);
+
         let commit = {
             let tab = self.tabs.get_mut(&tab_id)?;
-            let mut needs_vss_recompute = false;
-            let mut emitted_ops = Vec::with_capacity(ops.len());
-
-            for op in ops {
-                match &op {
-                    RenderOp::ReplaceRoot { root } => {
-                        let max_id = root.max_node_id().0;
-                        if max_id >= tab.next_node_id {
-                            tab.next_node_id = max_id.saturating_add(1);
-                        }
-                        tab.staged_nodes.clear();
-                        tab.root = Some(root.clone());
-                        tab.resolved_styles.clear();
-                        needs_vss_recompute = true;
-                        emitted_ops.push(op);
-                    }
-                    RenderOp::CreateNode { node } => {
-                        let max_id = node.max_node_id().0;
-                        if max_id >= tab.next_node_id {
-                            tab.next_node_id = max_id.saturating_add(1);
-                        }
-                        tab.staged_nodes.insert(node.id, node.clone());
-                        emitted_ops.push(op);
-                    }
-                    RenderOp::InsertChild {
-                        parent_id,
-                        child_id,
-                        index,
-                    } => {
-                        let child_opt = tab.staged_nodes.remove(child_id).or_else(|| {
-                            tab.root
-                                .as_mut()
-                                .and_then(|r| remove_child_recursive(r, *child_id))
-                        });
-                        if let (Some(root), Some(child)) = (tab.root.as_mut(), child_opt)
-                            && let Some(parent) = root.find_by_id_mut(*parent_id)
-                        {
-                            let clamped = (*index).min(parent.children.len());
-                            parent.children.insert(clamped, child);
-                            needs_vss_recompute = true;
-                        }
-                        emitted_ops.push(op);
-                    }
-                    RenderOp::RemoveNode { node_id } => {
-                        tab.staged_nodes.remove(node_id);
-                        if let Some(root) = tab.root.as_mut() {
-                            if root.id == *node_id {
-                                tab.root = None;
-                                needs_vss_recompute = true;
-                            } else if remove_child_recursive(root, *node_id).is_some() {
-                                needs_vss_recompute = true;
-                            }
-                        }
-                        emitted_ops.push(op);
-                    }
-                    RenderOp::SetAttribute {
-                        node_id,
-                        name,
-                        value,
-                    } => {
-                        if let Some(node) = tab
-                            .root
-                            .as_mut()
-                            .and_then(|r| r.find_by_id_mut(*node_id))
-                            .or_else(|| tab.staged_nodes.get_mut(node_id))
-                        {
-                            node.attributes.insert(name.clone(), value.clone());
-                            if name == "style" {
-                                node.inline_style = Some(value.clone());
-                            }
-                            sync_node_state_from_attrs(node);
-                            needs_vss_recompute = true;
-                        }
-                        emitted_ops.push(op);
-                    }
-                    RenderOp::RemoveAttribute { node_id, name } => {
-                        if let Some(node) = tab
-                            .root
-                            .as_mut()
-                            .and_then(|r| r.find_by_id_mut(*node_id))
-                            .or_else(|| tab.staged_nodes.get_mut(node_id))
-                        {
-                            node.attributes.remove(name);
-                            if name == "style" {
-                                node.inline_style = None;
-                            }
-                            sync_node_state_from_attrs(node);
-                            needs_vss_recompute = true;
-                        }
-                        emitted_ops.push(op);
-                    }
-                    RenderOp::SetText { node_id, text } => {
-                        if let Some(node) = tab
-                            .root
-                            .as_mut()
-                            .and_then(|r| r.find_by_id_mut(*node_id))
-                            .or_else(|| tab.staged_nodes.get_mut(node_id))
-                        {
-                            node.text.clone_from(text);
-                        }
-                        emitted_ops.push(op);
-                    }
-                    RenderOp::SetInternedStyles { .. } => {
-                        emitted_ops.push(op);
-                    }
-                    RenderOp::ClearStyles { node_id } => {
-                        if let Some(node) = tab.root.as_mut().and_then(|r| r.find_by_id_mut(*node_id))
-                        {
-                            node.resolved_styles.clear();
-                        }
-                        tab.resolved_styles.remove(node_id);
-                        emitted_ops.push(op);
-                    }
-                }
-            }
-
-            let mut style_table = Vec::new();
-            let mut diagnostics = Vec::new();
-
-            if needs_vss_recompute
-                && let Some(root) = tab.root.as_mut()
-            {
-                let resolution = LocalVssEngine::resolve(
-                    root,
-                    &tab.compiled_styles,
-                    &profile,
-                    &capabilities,
-                );
-                diagnostics.extend(resolution.diagnostics.clone());
-                let diff = LocalVssEngine::apply_and_diff(
-                    root,
-                    &tab.resolved_styles,
-                    &resolution,
-                );
-                tab.resolved_styles = resolution.resolved_by_node;
-
-                // If we emitted ReplaceRoot in this commit, refresh its snapshot so subscribers
-                // applying ReplaceRoot directly also observe the newly resolved styles!
-                for emitted in &mut emitted_ops {
-                    if let RenderOp::ReplaceRoot { root: r } = emitted {
-                        *r = root.clone();
-                    }
-                }
-
-                style_table = diff.style_table;
-                emitted_ops.extend(diff.ops);
-            }
-
             tab.revision = tab.revision.saturating_add(1);
-            let commit = RenderCommit {
-                tab_id,
-                revision: tab.revision,
-                ops: emitted_ops,
-                style_table,
-                diagnostics,
-            };
+            let commit = RenderCommit { tab_id, revision: tab.revision, ops: emitted_ops, style_table, diagnostics: Vec::new() };
             tab.last_commit = Some(commit.clone());
             commit
         };
-
         self.broadcast_commit(commit.clone());
         Some(commit)
     }
 
-    /// Returns the URL history stack for `tab_id`.
     #[must_use]
     pub fn history(&self, tab_id: FyreTabId) -> Option<&[String]> {
         self.tabs.get(&tab_id).map(|t| t.history.as_slice())
     }
 
-    /// Returns the current URL of `tab_id`, if any.
     #[must_use]
     pub fn current_url(&self, tab_id: FyreTabId) -> Option<&str> {
-        self.tabs.get(&tab_id).and_then(TabState::current_url)
+        self.tabs.get(&tab_id).and_then(TabMeta::current_url)
     }
 
-    /// Returns `true` if `tab_id` can navigate backward.
     #[must_use]
     pub fn can_go_back(&self, tab_id: FyreTabId) -> bool {
-        self.tabs.get(&tab_id).is_some_and(TabState::can_go_back)
+        self.tabs.get(&tab_id).is_some_and(TabMeta::can_go_back)
     }
 
-    /// Returns `true` if `tab_id` can navigate forward.
     #[must_use]
     pub fn can_go_forward(&self, tab_id: FyreTabId) -> bool {
-        self.tabs.get(&tab_id).is_some_and(TabState::can_go_forward)
+        self.tabs.get(&tab_id).is_some_and(TabMeta::can_go_forward)
     }
 
-    /// Returns the most recent [`RenderCommit`] produced for `tab_id`.
     #[must_use]
     pub fn last_commit(&self, tab_id: FyreTabId) -> Option<&RenderCommit> {
         self.tabs.get(&tab_id).and_then(|t| t.last_commit.as_ref())
     }
 
-    /// Returns the currently active lifecycle template and tier for `tab_id`, if any.
     #[must_use]
     pub fn active_lifecycle_template(
         &self,
@@ -617,349 +809,259 @@ impl LocalVmlMockHost {
             .map(|(tpl, tier)| (tpl, *tier))
     }
 
-    fn navigate_internal(&mut self, tab_id: FyreTabId, url: &str, mode: HistoryMode) {
-        if !self.tabs.contains_key(&tab_id) {
-            return;
-        }
+    fn push_profile_to_zig(&self, profile: &FyreClientProfile) {
+        let bytes = encode_client_profile(&WireClientProfile::from_fyre(profile));
+        // SAFETY: `self.handle.0` and wire bytes are valid for the call.
+        unsafe { ffi::crane_mock_host_set_client_profile(self.handle.0, CraneBytes::from_slice(&bytes)) };
+    }
 
-        if let Some(tab) = self.tabs.get_mut(&tab_id) {
-            tab.last_requested_url = Some(url.to_owned());
-            tab.connection_state = FyreConnectionState::Connecting;
-        }
-        self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Started {
-            tab_id,
-            url: url.to_owned(),
-        }));
-        self.broadcast_event(FyreHostEvent::ConnectionChanged {
-            tab_id,
-            state: FyreConnectionState::Connecting,
-        });
-
-        // 1. Offline mode handling: check PWA cache first.
-        if self.simulated_offline {
-            if let Some(cached_vml) = self.cached_routes.get(url).cloned() {
-                let offline_state = FyreConnectionState::Disconnected {
-                    reason: Some("Offline (serving cached route)".to_owned()),
-                };
-                self.commit_vml_document(tab_id, url, &cached_vml, mode, offline_state, true);
-                return;
+    fn push_capabilities_to_zig(&self, capabilities: &FyreDialectCapabilities) {
+        let mut w = WireWriter::new();
+        w.write_dialect_capabilities(&capabilities.to_wire());
+        let bytes = w.into_bytes();
+        if let Some(probe) = capabilities.memoized_probe_arc() {
+            let ctx = Box::into_raw(Box::new(ProbeCtx { probe }));
+            // SAFETY: `destroy_probe_ctx` frees `ctx` on replacement or host destroy.
+            unsafe {
+                ffi::crane_mock_host_set_dialect_capabilities(
+                    self.handle.0,
+                    CraneBytes::from_slice(&bytes),
+                    Some(zig_probe_trampoline),
+                    ctx.cast::<c_void>(),
+                    Some(destroy_probe_ctx),
+                );
             }
-            let message = "The Internet connection appears to be offline.".to_owned();
-            let state = FyreConnectionState::Disconnected {
-                reason: Some(message.clone()),
-            };
-            self.handle_navigation_failure(
-                tab_id,
-                url,
-                None,
-                message,
-                state,
-                FyreLifecycleTemplateKind::Disconnected,
-            );
-            return;
-        }
-
-        // 2. Check simulated HTTP error injection (route-specific then global).
-        if let Some(status) = self
-            .simulated_route_status
-            .get(url)
-            .copied()
-            .or(self.global_simulated_status)
-        {
-            let (kind, msg) = match status {
-                404 => (
-                    FyreLifecycleTemplateKind::NotFound,
-                    format!("Simulated HTTP 404 Not Found for '{url}'."),
-                ),
-                503 => (
-                    FyreLifecycleTemplateKind::Error,
-                    format!("Simulated HTTP 503 Service Unavailable for '{url}'."),
-                ),
-                other => (
-                    FyreLifecycleTemplateKind::Error,
-                    format!("Simulated HTTP {other} error for '{url}'."),
-                ),
-            };
-            let state = FyreConnectionState::Error {
-                status_code: Some(status),
-                message: msg.clone(),
-                failed_url: Some(url.to_owned()),
-            };
-            self.handle_navigation_failure(tab_id, url, Some(status), msg, state, kind);
-            return;
-        }
-
-        // 3. Dispatch registered route handler.
-        let response = if let Some(handler) = self.routes.get(url).cloned() {
-            handler(&self.profile)
         } else {
-            FyreRouteResponse::not_found(format!("Route '{url}' not found."))
-        };
-
-        match response {
-            FyreRouteResponse::Ok { body, .. } => {
-                // Automatic cache-on-fetch for PWA offline resilience.
-                self.cached_routes.insert(url.to_owned(), body.clone());
-                self.commit_vml_document(
-                    tab_id,
-                    url,
-                    &body,
-                    mode,
-                    FyreConnectionState::Connected,
-                    false,
-                );
-            }
-            FyreRouteResponse::NotFound { message } => {
-                let state = FyreConnectionState::Error {
-                    status_code: Some(404),
-                    message: message.clone(),
-                    failed_url: Some(url.to_owned()),
-                };
-                self.handle_navigation_failure(
-                    tab_id,
-                    url,
-                    Some(404),
-                    message,
-                    state,
-                    FyreLifecycleTemplateKind::NotFound,
-                );
-            }
-            FyreRouteResponse::ServiceUnavailable { message } => {
-                let state = FyreConnectionState::Error {
-                    status_code: Some(503),
-                    message: message.clone(),
-                    failed_url: Some(url.to_owned()),
-                };
-                self.handle_navigation_failure(
-                    tab_id,
-                    url,
-                    Some(503),
-                    message,
-                    state,
-                    FyreLifecycleTemplateKind::Error,
-                );
-            }
-            FyreRouteResponse::HttpError {
-                status_code,
-                message,
-            } => {
-                let kind = if status_code == 404 {
-                    FyreLifecycleTemplateKind::NotFound
-                } else {
-                    FyreLifecycleTemplateKind::Error
-                };
-                let state = FyreConnectionState::Error {
-                    status_code: Some(status_code),
-                    message: message.clone(),
-                    failed_url: Some(url.to_owned()),
-                };
-                self.handle_navigation_failure(
-                    tab_id,
-                    url,
-                    Some(status_code),
-                    message,
-                    state,
-                    kind,
+            // SAFETY: `self.handle.0` and wire bytes are valid.
+            unsafe {
+                ffi::crane_mock_host_set_dialect_capabilities(
+                    self.handle.0,
+                    CraneBytes::from_slice(&bytes),
+                    None,
+                    ptr::null_mut(),
+                    None,
                 );
             }
         }
     }
 
-    fn commit_vml_document(
+    fn query_tab_tree_raw(&self, tab_id: FyreTabId) -> Option<WireSubtreeNode> {
+        let mut out = CraneOwnedBytes::empty();
+        // SAFETY: `self.handle.0` and out-pointer are valid.
+        let status = unsafe { ffi::crane_mock_host_query(self.handle.0, CRANE_QUERY_TAB_TREE, tab_id.0, &mut out) };
+        let guard = OwnedBytes::from_raw(out);
+        (status == CRANE_MOCK_OK && !guard.as_slice().is_empty())
+            .then(|| WireReader::new(guard.as_slice()).read_subtree_node().ok())
+            .flatten()
+    }
+
+    fn query_tab_history(&self, tab_id: FyreTabId) -> Option<WireTabHistory> {
+        let mut out = CraneOwnedBytes::empty();
+        // SAFETY: `self.handle.0` and out-pointer are valid.
+        let status = unsafe { ffi::crane_mock_host_query(self.handle.0, CRANE_QUERY_TAB_HISTORY, tab_id.0, &mut out) };
+        let guard = OwnedBytes::from_raw(out);
+        (status == CRANE_MOCK_OK && !guard.as_slice().is_empty())
+            .then(|| WireReader::new(guard.as_slice()).read_tab_history().ok())
+            .flatten()
+    }
+
+    fn refresh_tab_history(&mut self, tab_id: FyreTabId) {
+        if let Some(hist) = self.query_tab_history(tab_id)
+            && let Some(tab) = self.tabs.get_mut(&tab_id)
+        {
+            tab.history = hist.urls;
+            tab.history_index = usize::try_from(hist.current_index).ok().filter(|&i| i < tab.history.len());
+        }
+    }
+
+    fn emit_simulated_failure(
         &mut self,
         tab_id: FyreTabId,
         url: &str,
-        vml: &str,
-        mode: HistoryMode,
-        connection_state: FyreConnectionState,
-        from_cache: bool,
+        status_code: Option<u16>,
+        message: String,
+        is_offline: bool,
     ) {
-        let parsed = match LocalVmlParser::parse(vml) {
-            Ok(doc) => doc,
-            Err(err) => {
-                let msg = format!("Failed to parse VML for '{url}': {err}");
-                let state = FyreConnectionState::Error {
-                    status_code: None,
-                    message: msg.clone(),
-                    failed_url: Some(url.to_owned()),
-                };
-                self.handle_navigation_failure(
-                    tab_id,
-                    url,
-                    None,
-                    msg,
-                    state,
-                    FyreLifecycleTemplateKind::Error,
-                );
-                return;
-            }
-        };
+        let mut w = WireWriter::new();
+        w.write_navigation_failure(&WireNavigationFailure {
+            tab_id: tab_id.0,
+            url: url.to_owned(),
+            message,
+            status_code: status_code.map(i32::from),
+            is_offline,
+        });
+        let bytes = w.into_bytes();
+        // SAFETY: `self.handle.0` and wire bytes are valid.
+        unsafe { ffi::crane_mock_host_emit_navigation_failure(self.handle.0, tab_id.0, CraneBytes::from_slice(&bytes)) };
+        self.drain_and_dispatch_zig_events(Some(url));
+    }
 
-        // Update Tier 1 live <head> templates and persist them into Tier 2.
-        self.lifecycle_store
-            .set_live_templates(parsed.head.lifecycle_templates.clone(), true);
+    fn drain_and_dispatch_zig_events(&mut self, navigated_url: Option<&str>) {
+        let raw_events = self.event_sink.drain();
+        let dyn_outcome = self.outcome_sink.lock().ok().and_then(|mut g| g.take());
+        let is_offline = self.is_simulated_offline();
 
-        // Assemble stylesheets in document order (<link rel="stylesheet"> + inline <style>).
-        let mut sources = Vec::new();
-        let mut diagnostics = parsed.diagnostics;
+        let mut pending_commits: BTreeMap<FyreTabId, RenderCommit> = BTreeMap::new();
+        let mut commit_order: Vec<FyreTabId> = Vec::new();
+        let mut nav_events: Vec<WireNavigationEvent> = Vec::new();
+        let mut nav_failures: Vec<WireNavigationFailure> = Vec::new();
+        let mut had_reset: HashSet<FyreTabId> = HashSet::new();
 
-        for link in &parsed.head.stylesheet_links {
-            let sheet_opt = if from_cache {
-                self.cached_stylesheets
-                    .get(&link.href)
-                    .or_else(|| self.stylesheets.get(&link.href))
-                    .cloned()
-            } else {
-                let found = self.stylesheets.get(&link.href).cloned();
-                if let Some(ref sheet) = found {
-                    self.cached_stylesheets
-                        .insert(link.href.clone(), sheet.clone());
-                }
-                found
-            };
+        for ev in raw_events {
+            let tab_id = FyreTabId(ev.tab_id);
+            match ev.kind {
+                CRANE_EVENT_RENDER_COMMIT => {
+                    let Ok(wire_commit) = WireReader::new(&ev.payload).read_render_commit() else {
+                        continue;
+                    };
+                    if let Some(WireRenderOp::ResetDocument(wire_root)) = wire_commit.ops.first() {
+                        had_reset.insert(tab_id);
+                        let (mut root, head_meta, mut diagnostics) = unwrap_zig_document_node(wire_root);
+                        self.lifecycle_store.set_live_templates(head_meta.lifecycle_templates.clone(), true);
+                        append_head_dialect_diagnostics(&head_meta, &self.profile.dialect, &mut diagnostics);
+                        ensure_inline_styles_populated(&mut root);
 
-            if let Some(sheet) = sheet_opt {
-                let css = wrap_with_media(link.media.as_deref(), &sheet.body);
-                let ct = if !sheet.content_type.is_empty() {
-                    Some(sheet.content_type)
-                } else {
-                    link.content_type.clone()
-                };
-                sources.push(VssStylesheetSource {
-                    css,
-                    url: Some(link.href.clone()),
-                    content_type: ct,
-                });
-            } else {
-                diagnostics.push(FyreDiagnostic::warning(
-                    "host.stylesheet-not-found",
-                    format!("Stylesheet '{}' referenced by '{url}' was not found.", link.href),
-                ));
-            }
-        }
+                        let (style_table, style_ops, resolved_map) = build_interned_styles_from_tree(&root);
+                        let mut ops = Vec::with_capacity(1 + style_ops.len());
+                        ops.push(RenderOp::ReplaceRoot { root });
+                        ops.extend(style_ops);
 
-        for inline in &parsed.head.inline_styles {
-            let css = wrap_with_media(inline.media.as_deref(), &inline.css);
-            sources.push(VssStylesheetSource {
-                css,
-                url: None,
-                content_type: inline.content_type.clone(),
-            });
-        }
-
-        let stylesheet_map = if from_cache {
-            let mut merged = self.stylesheets.clone();
-            merged.extend(self.cached_stylesheets.clone());
-            merged
-        } else {
-            self.stylesheets.clone()
-        };
-
-        let loader = |target_url: &str| -> Option<VssLoadedStylesheet> {
-            stylesheet_map.get(target_url).map(|s| VssLoadedStylesheet {
-                css: s.body.clone(),
-                content_type: if s.content_type.is_empty() {
-                    Some(VSS_MEDIA_TYPE.to_owned())
-                } else {
-                    Some(s.content_type.clone())
-                },
-            })
-        };
-
-        let compiled = LocalVssEngine::compile(&sources, &self.profile.dialect, Some(&loader));
-        diagnostics.extend(compiled.diagnostics.clone());
-
-        let mut root = parsed.root;
-        let resolution =
-            LocalVssEngine::resolve(&root, &compiled, &self.profile, &self.capabilities);
-        diagnostics.extend(resolution.diagnostics.clone());
-
-        let empty_prev = BTreeMap::new();
-        let diff = LocalVssEngine::apply_and_diff(&mut root, &empty_prev, &resolution);
-
-        let (commit, nav_event, cleared_lifecycle) = {
-            let Some(tab) = self.tabs.get_mut(&tab_id) else {
-                return;
-            };
-            let had_lifecycle = tab.active_lifecycle.take().is_some();
-
-            // Update history stack.
-            match mode {
-                HistoryMode::Push => {
-                    if let Some(idx) = tab.history_index {
-                        tab.history.truncate(idx + 1);
-                    }
-                    tab.history.push(url.to_owned());
-                    tab.history_index = Some(tab.history.len() - 1);
-                }
-                HistoryMode::ReplaceCurrent => {
-                    if let Some(idx) = tab.history_index {
-                        if let Some(slot) = tab.history.get_mut(idx) {
-                            *slot = url.to_owned();
+                        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                            tab.staged_nodes.clear();
+                            tab.lifecycle_override_root = None;
+                            tab.resolved_styles = resolved_map;
+                            tab.revision = tab.revision.saturating_add(1);
+                            let commit = RenderCommit { tab_id, revision: tab.revision, ops, style_table, diagnostics };
+                            tab.last_commit = Some(commit.clone());
+                            if !pending_commits.contains_key(&tab_id) {
+                                commit_order.push(tab_id);
+                            }
+                            pending_commits.insert(tab_id, commit);
+                        }
+                    } else if let Some(existing) = pending_commits.get_mut(&tab_id) {
+                        merge_wire_commit_ops(&wire_commit, true, &mut existing.style_table, &mut existing.ops, self.tabs.get_mut(&tab_id));
+                        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                            tab.last_commit = Some(existing.clone());
                         }
                     } else {
-                        tab.history.push(url.to_owned());
-                        tab.history_index = Some(0);
+                        let (mut style_table, mut ops) = (Vec::new(), Vec::new());
+                        merge_wire_commit_ops(&wire_commit, true, &mut style_table, &mut ops, self.tabs.get_mut(&tab_id));
+                        if !ops.is_empty() && let Some(tab) = self.tabs.get_mut(&tab_id) {
+                            tab.revision = tab.revision.saturating_add(1);
+                            let commit = RenderCommit { tab_id, revision: tab.revision, ops, style_table, diagnostics: Vec::new() };
+                            tab.last_commit = Some(commit.clone());
+                            commit_order.push(tab_id);
+                            pending_commits.insert(tab_id, commit);
+                        }
                     }
                 }
-                HistoryMode::Traverse(target_idx) => {
-                    if target_idx < tab.history.len() {
-                        tab.history_index = Some(target_idx);
+                CRANE_EVENT_NAVIGATION => {
+                    if let Ok(nav) = WireReader::new(&ev.payload).read_navigation_event() {
+                        nav_events.push(nav);
                     }
                 }
-                HistoryMode::PopToRoot => {
-                    if !tab.history.is_empty() {
-                        tab.history.truncate(1);
-                        tab.history_index = Some(0);
+                CRANE_EVENT_NAVIGATION_FAILURE => {
+                    if let Ok(fail) = WireReader::new(&ev.payload).read_navigation_failure() {
+                        nav_failures.push(fail);
                     }
+                }
+                CRANE_EVENT_DIALOG_REQUEST
+                | CRANE_EVENT_CONSOLE
+                | CRANE_EVENT_CONNECTION_STATE
+                | CRANE_EVENT_FONT_FACE => {}
+                _ => {}
+            }
+        }
+
+        // Automatic PWA cache-on-fetch when online navigation succeeds.
+        if !is_offline && !had_reset.is_empty() {
+            let cache_entry = match dyn_outcome.as_ref() {
+                Some(DynamicRouteOutcome::Ok { url, preprocessed_vml }) => {
+                    Some((url.clone(), preprocessed_vml.clone()))
+                }
+                _ => navigated_url
+                    .and_then(|u| self.static_route_vml.get(u).map(|v| (u.to_owned(), v.clone()))),
+            };
+            if let Some((url, vml)) = cache_entry {
+                self.cached_routes.insert(url.clone());
+                // SAFETY: Cache route in Zig's offline map without disturbing online routes.
+                unsafe {
+                    let _ = ffi::crane_mock_host_register_route(
+                        self.handle.0,
+                        CraneBytes::from_str(&url),
+                        CraneBytes::from_str(&vml),
+                        true,
+                    );
                 }
             }
-
-            tab.next_node_id = parsed.next_node_id.0.max(root.max_node_id().0 + 1);
-            tab.staged_nodes.clear();
-            tab.root = Some(root.clone());
-            tab.compiled_styles = compiled;
-            tab.resolved_styles = resolution.resolved_by_node;
-            tab.connection_state = connection_state.clone();
-            tab.revision = tab.revision.saturating_add(1);
-
-            let mut ops = Vec::with_capacity(1 + diff.ops.len());
-            ops.push(RenderOp::ReplaceRoot { root });
-            ops.extend(diff.ops);
-
-            let commit = RenderCommit {
-                tab_id,
-                revision: tab.revision,
-                ops,
-                style_table: diff.style_table,
-                diagnostics,
-            };
-            tab.last_commit = Some(commit.clone());
-
-            let entry_index = tab.history_index.unwrap_or(0);
-            let nav_event = FyreNavigationEvent::Committed {
-                tab_id,
-                url: url.to_owned(),
-                title: parsed.head.title,
-                entry_index,
-                can_go_back: tab.can_go_back(),
-                can_go_forward: tab.can_go_forward(),
-            };
-            (commit, nav_event, had_lifecycle)
-        };
-
-        if cleared_lifecycle {
-            self.broadcast_event(FyreHostEvent::LifecycleTemplateChanged {
-                tab_id,
-                active: None,
-            });
         }
-        self.broadcast_commit(commit);
-        self.broadcast_event(FyreHostEvent::ConnectionChanged {
-            tab_id,
-            state: connection_state,
-        });
-        self.broadcast_event(FyreHostEvent::Navigation(nav_event));
+
+        for tab_id in commit_order {
+            if let Some(commit) = pending_commits.remove(&tab_id) {
+                if had_reset.contains(&tab_id)
+                    && self.tabs.get_mut(&tab_id).and_then(|t| t.active_lifecycle.take()).is_some()
+                {
+                    self.broadcast_event(FyreHostEvent::LifecycleTemplateChanged { tab_id, active: None });
+                }
+                self.broadcast_commit(commit);
+            }
+        }
+
+        for nav in nav_events {
+            let tab_id = FyreTabId(nav.tab_id);
+            self.refresh_tab_history(tab_id);
+            let conn_state = if is_offline {
+                FyreConnectionState::Disconnected { reason: Some("Offline (serving cached route)".to_owned()) }
+            } else {
+                FyreConnectionState::Connected
+            };
+            let (entry_index, can_go_back, can_go_forward) =
+                if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                    tab.connection_state = conn_state.clone();
+                    (tab.history_index.unwrap_or(0), tab.can_go_back(), tab.can_go_forward())
+                } else {
+                    (usize::try_from(nav.entry_index).unwrap_or(0), false, false)
+                };
+            self.broadcast_event(FyreHostEvent::ConnectionChanged { tab_id, state: conn_state });
+            self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Committed {
+                tab_id,
+                url: nav.url,
+                title: nav.title,
+                entry_index,
+                can_go_back,
+                can_go_forward,
+            }));
+        }
+
+        for fail in nav_failures {
+            let tab_id = FyreTabId(fail.tab_id);
+            let (status_code, message, template_kind, conn_state) = if fail.is_offline {
+                let state = FyreConnectionState::Disconnected { reason: Some(fail.message.clone()) };
+                (None, fail.message, FyreLifecycleTemplateKind::Disconnected, state)
+            } else if let Some(DynamicRouteOutcome::Error { status_code, message }) = dyn_outcome.as_ref() {
+                let kind = if *status_code == 404 { FyreLifecycleTemplateKind::NotFound } else { FyreLifecycleTemplateKind::Error };
+                let state = FyreConnectionState::Error {
+                    status_code: Some(*status_code),
+                    message: message.clone(),
+                    failed_url: Some(fail.url.clone()),
+                };
+                (Some(*status_code), message.clone(), kind, state)
+            } else {
+                let code = fail.status_code.and_then(|c| u16::try_from(c).ok()).or_else(|| {
+                    (fail.message.contains("No VML route registered")
+                        || fail.message.contains("No route registered"))
+                        .then_some(404)
+                });
+                let kind = if code == Some(404) { FyreLifecycleTemplateKind::NotFound } else { FyreLifecycleTemplateKind::Error };
+                let state = FyreConnectionState::Error {
+                    status_code: code,
+                    message: fail.message.clone(),
+                    failed_url: Some(fail.url.clone()),
+                };
+                (code, fail.message, kind, state)
+            };
+            self.handle_navigation_failure(tab_id, &fail.url, status_code, message, conn_state, template_kind);
+        }
     }
 
     fn handle_navigation_failure(
@@ -971,75 +1073,56 @@ impl LocalVmlMockHost {
         connection_state: FyreConnectionState,
         template_kind: FyreLifecycleTemplateKind,
     ) {
-        let resolved_tpl = self
-            .lifecycle_store
-            .resolve(template_kind)
-            .map(|(tpl, tier)| (tpl.clone(), tier));
+        let resolved_tpl = self.lifecycle_store.resolve(template_kind).map(|(tpl, tier)| (tpl.clone(), tier));
+        let has_dom = self.node_snapshot(tab_id).is_some();
+        let should_replace = match resolved_tpl.as_ref().map(|(t, _)| t.presentation) {
+            Some(FyreLifecyclePresentation::Replace) => true,
+            Some(FyreLifecyclePresentation::Automatic) => !has_dom,
+            Some(FyreLifecyclePresentation::Overlay) | None => false,
+        };
 
-        let maybe_commit = {
-            let Some(tab) = self.tabs.get_mut(&tab_id) else {
-                return;
-            };
-            tab.connection_state = connection_state.clone();
-            tab.active_lifecycle.clone_from(&resolved_tpl);
-
-            let should_replace = match resolved_tpl.as_ref().map(|(t, _)| t.presentation) {
-                Some(FyreLifecyclePresentation::Replace) => true,
-                Some(FyreLifecyclePresentation::Automatic) => tab.root.is_none(),
-                Some(FyreLifecyclePresentation::Overlay) | None => false,
-            };
-
-            if should_replace {
-                if let Some((ref tpl, _)) = resolved_tpl {
-                    let mut next_id = 1u64;
-                    let mut tpl_root = tpl.root.clone_with_fresh_ids(&mut next_id);
-                    let resolution = LocalVssEngine::resolve(
-                        &tpl_root,
-                        &tab.compiled_styles,
-                        &self.profile,
-                        &self.capabilities,
-                    );
-                    let empty_prev = BTreeMap::new();
-                    let diff = LocalVssEngine::apply_and_diff(&mut tpl_root, &empty_prev, &resolution);
-
-                    tab.next_node_id = next_id;
-                    tab.staged_nodes.clear();
-                    tab.root = Some(tpl_root.clone());
-                    tab.resolved_styles = resolution.resolved_by_node;
-                    tab.revision = tab.revision.saturating_add(1);
-
-                    let mut ops = Vec::with_capacity(1 + diff.ops.len());
-                    ops.push(RenderOp::ReplaceRoot { root: tpl_root });
-                    ops.extend(diff.ops);
-
-                    let commit = RenderCommit {
-                        tab_id,
-                        revision: tab.revision,
-                        ops,
-                        style_table: diff.style_table,
-                        diagnostics: resolution.diagnostics,
-                    };
-                    tab.last_commit = Some(commit.clone());
-                    Some(commit)
-                } else {
-                    None
-                }
-            } else {
-                None
+        let maybe_commit = if should_replace && let Some((ref tpl, _)) = resolved_tpl {
+            let mut next_id = 1u64;
+            let mut tpl_root = tpl.root.clone_with_fresh_ids(&mut next_id);
+            let resolution = LocalVssEngine::resolve(
+                &tpl_root,
+                &VssCompiledStylesheetSet::default(),
+                &self.profile,
+                &self.capabilities,
+            );
+            let diff = LocalVssEngine::apply_and_diff(&mut tpl_root, &BTreeMap::new(), &resolution);
+            self.tabs.get_mut(&tab_id).map(|tab| {
+                tab.connection_state = connection_state.clone();
+                tab.active_lifecycle.clone_from(&resolved_tpl);
+                tab.lifecycle_override_root = Some(tpl_root.clone());
+                tab.resolved_styles = resolution.resolved_by_node;
+                tab.revision = tab.revision.saturating_add(1);
+                let mut ops = Vec::with_capacity(1 + diff.ops.len());
+                ops.push(RenderOp::ReplaceRoot { root: tpl_root });
+                ops.extend(diff.ops);
+                let commit = RenderCommit {
+                    tab_id,
+                    revision: tab.revision,
+                    ops,
+                    style_table: diff.style_table,
+                    diagnostics: resolution.diagnostics,
+                };
+                tab.last_commit = Some(commit.clone());
+                commit
+            })
+        } else {
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                tab.connection_state = connection_state.clone();
+                tab.active_lifecycle.clone_from(&resolved_tpl);
             }
+            None
         };
 
         if let Some(commit) = maybe_commit {
             self.broadcast_commit(commit);
         }
-        self.broadcast_event(FyreHostEvent::ConnectionChanged {
-            tab_id,
-            state: connection_state,
-        });
-        self.broadcast_event(FyreHostEvent::LifecycleTemplateChanged {
-            tab_id,
-            active: resolved_tpl,
-        });
+        self.broadcast_event(FyreHostEvent::ConnectionChanged { tab_id, state: connection_state });
+        self.broadcast_event(FyreHostEvent::LifecycleTemplateChanged { tab_id, active: resolved_tpl });
         self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Failed {
             tab_id,
             url: url.to_owned(),
@@ -1048,59 +1131,26 @@ impl LocalVmlMockHost {
         }));
     }
 
-    fn re_resolve_tab_styles(&mut self, tab_id: FyreTabId) {
-        let profile = self.profile.clone();
-        let capabilities = self.capabilities.clone();
-        let commit_opt = {
-            let Some(tab) = self.tabs.get_mut(&tab_id) else {
-                return;
-            };
-            let Some(root) = tab.root.as_mut() else {
-                return;
-            };
-            let resolution =
-                LocalVssEngine::resolve(root, &tab.compiled_styles, &profile, &capabilities);
-            let diff = LocalVssEngine::apply_and_diff(root, &tab.resolved_styles, &resolution);
-            tab.resolved_styles = resolution.resolved_by_node;
-
-            if diff.is_empty() {
-                None
-            } else {
-                tab.revision = tab.revision.saturating_add(1);
-                let commit = RenderCommit {
-                    tab_id,
-                    revision: tab.revision,
-                    ops: diff.ops,
-                    style_table: diff.style_table,
-                    diagnostics: resolution.diagnostics,
-                };
-                tab.last_commit = Some(commit.clone());
-                Some(commit)
-            }
-        };
-
-        if let Some(commit) = commit_opt {
-            self.broadcast_commit(commit);
-        }
-    }
-
     fn broadcast_commit(&mut self, commit: RenderCommit) {
-        self.commit_subscribers
-            .retain(|tx| tx.send(commit.clone()).is_ok());
+        self.commit_subscribers.retain(|tx| tx.send(commit.clone()).is_ok());
         self.broadcast_event(FyreHostEvent::Commit(commit));
     }
 
     fn broadcast_event(&mut self, event: FyreHostEvent) {
-        self.event_subscribers
-            .retain(|tx| tx.send(event.clone()).is_ok());
+        self.event_subscribers.retain(|tx| tx.send(event.clone()).is_ok());
     }
 }
 
 impl FyreHost for LocalVmlMockHost {
     fn create_tab(&mut self, initial_url: Option<&str>) -> FyreTabId {
-        let tab_id = FyreTabId(self.next_tab_id);
-        self.next_tab_id = self.next_tab_id.saturating_add(1);
-        self.tabs.insert(tab_id, TabState::new());
+        let mut raw_tab_id = 0u64;
+        // SAFETY: `self.handle.0` and out-pointer are valid.
+        let status = unsafe {
+            ffi::crane_mock_host_create_tab(self.handle.0, CraneBytes::empty(), &mut raw_tab_id)
+        };
+        assert_eq!(status, CRANE_MOCK_OK, "crane_mock_host_create_tab failed");
+        let tab_id = FyreTabId(raw_tab_id);
+        self.tabs.insert(tab_id, TabMeta::new());
         if let Some(url) = initial_url {
             self.navigate(tab_id, url);
         }
@@ -1108,124 +1158,168 @@ impl FyreHost for LocalVmlMockHost {
     }
 
     fn close_tab(&mut self, tab_id: FyreTabId) {
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_close_tab(self.handle.0, tab_id.0) };
+        let _ = self.event_sink.drain();
         self.tabs.remove(&tab_id);
         self.pending_dialogs.retain(|_, req| req.tab_id != tab_id);
     }
 
     fn navigate(&mut self, tab_id: FyreTabId, url: &str) {
-        self.navigate_internal(tab_id, url, HistoryMode::Push);
+        if !self.tabs.contains_key(&tab_id) {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.last_requested_url = Some(url.to_owned());
+            tab.connection_state = FyreConnectionState::Connecting;
+        }
+        self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Started { tab_id, url: url.to_owned() }));
+        self.broadcast_event(FyreHostEvent::ConnectionChanged { tab_id, state: FyreConnectionState::Connecting });
+
+        let offline = self.is_simulated_offline();
+        if offline && !self.cached_routes.contains(url) {
+            self.emit_simulated_failure(tab_id, url, None, "The Internet connection appears to be offline.".to_owned(), true);
+            return;
+        }
+        if !offline
+            && let Some(status) = self.simulated_route_status.get(url).copied().or(self.global_simulated_status)
+        {
+            let msg = match status {
+                404 => format!("Simulated HTTP 404 Not Found for '{url}'."),
+                503 => format!("Simulated HTTP 503 Service Unavailable for '{url}'."),
+                other => format!("Simulated HTTP {other} error for '{url}'."),
+            };
+            self.emit_simulated_failure(tab_id, url, Some(status), msg, false);
+            return;
+        }
+        // SAFETY: `self.handle.0` and `url` slice are valid.
+        unsafe { ffi::crane_mock_host_navigate(self.handle.0, tab_id.0, CraneBytes::from_str(url)) };
+        self.drain_and_dispatch_zig_events(Some(url));
     }
 
     fn go_back(&mut self, tab_id: FyreTabId) -> bool {
-        let target = self.tabs.get(&tab_id).and_then(|tab| {
-            let idx = tab.history_index?;
-            if idx == 0 {
-                return None;
-            }
-            let prev_idx = idx - 1;
-            tab.history.get(prev_idx).cloned().map(|u| (prev_idx, u))
-        });
-        let Some((prev_idx, url)) = target else {
+        if !self.can_go_back(tab_id) {
             return false;
-        };
-        self.navigate_internal(tab_id, &url, HistoryMode::Traverse(prev_idx));
+        }
+        let target_url = self.tabs.get(&tab_id).and_then(|t| {
+            t.history_index.and_then(|i| i.checked_sub(1)).and_then(|p| t.history.get(p).cloned())
+        });
+        if let Some(ref url) = target_url {
+            self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Started { tab_id, url: url.clone() }));
+        }
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_go_history(self.handle.0, tab_id.0, -1) };
+        self.drain_and_dispatch_zig_events(target_url.as_deref());
         true
     }
 
     fn go_forward(&mut self, tab_id: FyreTabId) -> bool {
-        let target = self.tabs.get(&tab_id).and_then(|tab| {
-            let idx = tab.history_index?;
-            let next_idx = idx + 1;
-            tab.history.get(next_idx).cloned().map(|u| (next_idx, u))
-        });
-        let Some((next_idx, url)) = target else {
+        if !self.can_go_forward(tab_id) {
             return false;
-        };
-        self.navigate_internal(tab_id, &url, HistoryMode::Traverse(next_idx));
+        }
+        let target_url = self
+            .tabs
+            .get(&tab_id)
+            .and_then(|t| t.history_index.and_then(|i| t.history.get(i + 1).cloned()));
+        if let Some(ref url) = target_url {
+            self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Started { tab_id, url: url.clone() }));
+        }
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_go_history(self.handle.0, tab_id.0, 1) };
+        self.drain_and_dispatch_zig_events(target_url.as_deref());
         true
     }
 
     fn reload(&mut self, tab_id: FyreTabId) {
-        let Some(url) = self
-            .tabs
-            .get(&tab_id)
-            .and_then(TabState::current_url)
-            .map(str::to_owned)
-        else {
+        let Some(url) = self.current_url(tab_id).map(str::to_owned) else { return };
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.connection_state = FyreConnectionState::Connecting;
+        }
+        self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Started { tab_id, url: url.clone() }));
+        self.broadcast_event(FyreHostEvent::ConnectionChanged { tab_id, state: FyreConnectionState::Connecting });
+
+        let offline = self.is_simulated_offline();
+        if offline && !self.cached_routes.contains(&url) {
+            self.emit_simulated_failure(tab_id, &url, None, "The Internet connection appears to be offline.".to_owned(), true);
             return;
-        };
-        self.navigate_internal(tab_id, &url, HistoryMode::ReplaceCurrent);
+        }
+        if !offline
+            && let Some(status) = self.simulated_route_status.get(&url).copied().or(self.global_simulated_status)
+        {
+            self.emit_simulated_failure(tab_id, &url, Some(status), format!("Simulated HTTP {status} error for '{url}'."), false);
+            return;
+        }
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_reload(self.handle.0, tab_id.0) };
+        self.drain_and_dispatch_zig_events(Some(&url));
     }
 
     fn pop_to_root(&mut self, tab_id: FyreTabId) -> bool {
         let root_url = self.tabs.get(&tab_id).and_then(|tab| {
             let idx = tab.history_index?;
-            if idx == 0 && tab.history.len() <= 1 {
-                return None;
-            }
-            tab.history.first().cloned()
+            if idx == 0 && tab.history.len() <= 1 { None } else { tab.history.first().cloned() }
         });
-        let Some(url) = root_url else {
-            return false;
-        };
-        self.navigate_internal(tab_id, &url, HistoryMode::PopToRoot);
+        let Some(url) = root_url else { return false };
+        self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Started { tab_id, url: url.clone() }));
+
+        let vml_opt = self.static_route_vml.get(&url).cloned().or_else(|| {
+            self.dynamic_routes.get(&url).and_then(|h| match h(&self.profile) {
+                FyreRouteResponse::Ok { body, .. } => Some(preprocess_vml_for_zig(&body)),
+                _ => None,
+            })
+        });
+        if let Some(vml) = vml_opt {
+            // SAFETY: `self.handle.0` and slices are valid; hint 5 = `pop_to_root`.
+            let _ = unsafe {
+                ffi::crane_mock_host_load_vml_ex(
+                    self.handle.0,
+                    tab_id.0,
+                    CraneBytes::from_str(&url),
+                    CraneBytes::from_str(&vml),
+                    5,
+                    ptr::null_mut(),
+                )
+            };
+            self.drain_and_dispatch_zig_events(Some(&url));
+        } else {
+            self.navigate(tab_id, &url);
+        }
         true
     }
 
     fn dispatch_input(&mut self, tab_id: FyreTabId, event: FyreInputEvent) {
-        // Apply built-in focus & control state updates so :focus / :checked VSS rules stay live.
-        match &event {
-            FyreInputEvent::FocusChanged { node_id } => {
-                let changed = self
-                    .tabs
-                    .get_mut(&tab_id)
-                    .and_then(|tab| tab.root.as_mut())
-                    .is_some_and(|root| set_focus_recursive(root, *node_id));
-                if changed {
-                    self.re_resolve_tab_styles(tab_id);
-                }
-            }
+        let wire_event = match &event {
+            FyreInputEvent::Activate { node_id } => Some(WireInputEvent::Activate(node_id.0)),
+            FyreInputEvent::FocusChanged { node_id } => Some(WireInputEvent::Focus(node_id.map(|id| id.0))),
             FyreInputEvent::EditControl { node_id, state } => {
-                let mut mutated = false;
-                if let Some(tab) = self.tabs.get_mut(&tab_id)
-                    && let Some(node) = tab.root.as_mut().and_then(|r| r.find_by_id_mut(*node_id))
-                {
-                    node.control_state = Some(state.clone());
-                    match state {
-                        FyreControlState::Text(text) => {
-                            node.attributes.insert("value".to_owned(), text.clone());
-                        }
-                        FyreControlState::Bool(checked) => {
-                            node.attributes.insert(
-                                "checked".to_owned(),
-                                if *checked { "true" } else { "false" }.to_owned(),
-                            );
-                            node.interaction_states
-                                .set(FyreInteractionStates::CHECKED, *checked);
-                        }
-                        FyreControlState::Number(n) => {
-                            node.attributes.insert("value".to_owned(), n.to_string());
-                        }
-                        FyreControlState::Selection(sel) => {
-                            node.attributes.insert("selected".to_owned(), sel.clone());
-                        }
-                    }
-                    mutated = true;
-                }
-                if mutated {
-                    self.re_resolve_tab_styles(tab_id);
-                }
+                Some(WireInputEvent::EditControl { node_id: node_id.0, state: WireControlState::from_fyre(Some(state)) })
             }
-            _ => {}
+            FyreInputEvent::KeyPress { node_id, key } => Some(WireInputEvent::Key {
+                node_id: node_id.map(|id| id.0),
+                key: key.clone(),
+                code: key.clone(),
+                is_down: true,
+                modifiers: 0,
+            }),
+            FyreInputEvent::Scroll { .. } => None,
+            FyreInputEvent::CustomEvent { node_id, name, .. } => {
+                Some(WireInputEvent::CustomEvent { node_id: node_id.0, name: name.clone(), detail_json: None })
+            }
+        };
+        if let Some(wev) = wire_event {
+            let mut w = WireWriter::new();
+            w.write_input_event(&wev);
+            let bytes = w.into_bytes();
+            // SAFETY: `self.handle.0` and wire bytes are valid.
+            unsafe { ffi::crane_mock_host_dispatch_input(self.handle.0, tab_id.0, CraneBytes::from_slice(&bytes)) };
+            self.drain_and_dispatch_zig_events(None);
         }
 
-        // Temporarily extract callbacks so handlers receive `&mut Self` cleanly without RefCell.
         let mut callbacks = std::mem::take(&mut self.input_callbacks);
         for cb in &mut callbacks {
             cb(self, tab_id, &event);
         }
-        let newly_registered = std::mem::take(&mut self.input_callbacks);
-        callbacks.extend(newly_registered);
+        callbacks.extend(std::mem::take(&mut self.input_callbacks));
         self.input_callbacks = callbacks;
     }
 
@@ -1233,22 +1327,29 @@ impl FyreHost for LocalVmlMockHost {
         if self.pending_dialogs.remove(&request_id).is_none() {
             return false;
         }
+        let wire_resp = match &response {
+            FyreDialogResponse::Accepted(text) => WireDialogResponse { accepted: true, text: text.clone() },
+            FyreDialogResponse::Dismissed => WireDialogResponse { accepted: false, text: None },
+        };
+        let mut w = WireWriter::new();
+        w.write_dialog_response(&wire_resp);
+        let bytes = w.into_bytes();
+        // SAFETY: `self.handle.0` and wire bytes are valid.
+        unsafe { ffi::crane_mock_host_respond_dialog(self.handle.0, request_id, CraneBytes::from_slice(&bytes)) };
+
         let mut callbacks = std::mem::take(&mut self.dialog_callbacks);
         for cb in &mut callbacks {
             cb(self, request_id, &response);
         }
-        let newly_registered = std::mem::take(&mut self.dialog_callbacks);
-        callbacks.extend(newly_registered);
+        callbacks.extend(std::mem::take(&mut self.dialog_callbacks));
         self.dialog_callbacks = callbacks;
         true
     }
 
     fn sync_client_profile(&mut self, profile: FyreClientProfile) {
-        self.profile = profile;
-        let tab_ids: Vec<FyreTabId> = self.tabs.keys().copied().collect();
-        for tab_id in tab_ids {
-            self.re_resolve_tab_styles(tab_id);
-        }
+        self.profile = profile.clone();
+        self.push_profile_to_zig(&profile);
+        self.drain_and_dispatch_zig_events(None);
     }
 
     fn client_profile(&self) -> &FyreClientProfile {
@@ -1256,7 +1357,15 @@ impl FyreHost for LocalVmlMockHost {
     }
 
     fn node_snapshot(&self, tab_id: FyreTabId) -> Option<FyreSubtreeNode> {
-        self.tabs.get(&tab_id).and_then(|t| t.root.clone())
+        let tab = self.tabs.get(&tab_id)?;
+        if let Some(ref override_root) = tab.lifecycle_override_root {
+            return Some(override_root.clone());
+        }
+        let wire_tree = self.query_tab_tree_raw(tab_id)?;
+        let (mut root, _, _) = unwrap_zig_document_node(&wire_tree);
+        ensure_inline_styles_populated(&mut root);
+        overlay_resolved_styles_if_missing(&mut root, &tab.resolved_styles);
+        Some(root)
     }
 
     fn connection_state(&self, tab_id: FyreTabId) -> Option<FyreConnectionState> {
@@ -1284,59 +1393,415 @@ impl FyreHost for LocalVmlMockHost {
     }
 }
 
-fn wrap_with_media(media: Option<&str>, css: &str) -> String {
-    match media.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(m) => format!("@media {m} {{\n{css}\n}}"),
-        None => css.to_owned(),
+// ============================================================================
+// Wire / VML Bridge Helpers
+// ============================================================================
+
+fn preprocess_vml_for_zig(vml: &str) -> String {
+    let mut out = String::with_capacity(vml.len() + 64);
+    let bytes = vml.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'<' {
+            if vml[i..].starts_with("<!--") && let Some(end) = vml[i + 4..].find("-->") {
+                let next = i + 4 + end + 3;
+                out.push_str(&vml[i..next]);
+                i = next;
+                continue;
+            }
+            if vml[i..].starts_with("<![CDATA[") && let Some(end) = vml[i + 9..].find("]]>") {
+                let next = i + 9 + end + 3;
+                out.push_str(&vml[i..next]);
+                i = next;
+                continue;
+            }
+            if bytes.get(i..i + 5).is_some_and(|s| s.eq_ignore_ascii_case(b"<link"))
+                && bytes.get(i + 5).is_some_and(u8::is_ascii_whitespace)
+                && let Some(tag_end) = find_tag_close(bytes, i)
+            {
+                let tag_src = &vml[i..=tag_end];
+                out.push_str(try_rewrite_link_with_media(tag_src).as_deref().unwrap_or(tag_src));
+                i = tag_end + 1;
+                continue;
+            }
+            if bytes.get(i..i + 6).is_some_and(|s| s.eq_ignore_ascii_case(b"<style"))
+                && bytes.get(i + 6).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+                && let Some(open_end) = find_tag_close(bytes, i)
+            {
+                let open_tag = &vml[i..=open_end];
+                if !open_tag.ends_with("/>")
+                    && let Some(close_rel) = vml[open_end + 1..].to_ascii_lowercase().find("</style>")
+                {
+                    let css_end = open_end + 1 + close_rel;
+                    let norm_css = normalize_ratatui_vss(&vml[open_end + 1..css_end]);
+                    let final_css = match extract_xml_attr(open_tag, "media")
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                    {
+                        Some(m) => {
+                            let h = normalize_ratatui_vss(&format!("@media {m} {{ }}"));
+                            format!("{} {{\n{norm_css}\n}}", h.trim_end_matches("{ }").trim())
+                        }
+                        None => norm_css,
+                    };
+                    out.push_str(open_tag);
+                    out.push_str(&final_css);
+                    i = css_end;
+                    continue;
+                }
+            }
+        }
+        let ch_len = vml[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&vml[i..i + ch_len]);
+        i += ch_len;
     }
+    out
 }
 
-fn remove_child_recursive(parent: &mut FyreSubtreeNode, target: FyreNodeId) -> Option<FyreSubtreeNode> {
-    if let Some(pos) = parent.children.iter().position(|c| c.id == target) {
-        return Some(parent.children.remove(pos));
+fn try_rewrite_link_with_media(tag_src: &str) -> Option<String> {
+    let media = extract_xml_attr(tag_src, "media")?;
+    let media = media.trim();
+    if media.is_empty()
+        || !extract_xml_attr(tag_src, "rel")?
+            .split_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+    {
+        return None;
     }
-    for child in &mut parent.children {
-        if let Some(removed) = remove_child_recursive(child, target) {
-            return Some(removed);
+    let href = extract_xml_attr(tag_src, "href")?;
+    let ct = extract_xml_attr(tag_src, "type").unwrap_or_else(|| VSS_MEDIA_TYPE.to_owned());
+    let norm = normalize_ratatui_vss(&format!("@media {media} {{ }}"));
+    let media_expr = norm.strip_prefix("@media").unwrap_or(media).trim_end_matches("{ }").trim();
+    Some(format!("<style type=\"{ct}\">@import url(\"{href}\") {media_expr};</style>"))
+}
+
+fn find_tag_close(bytes: &[u8], start: usize) -> Option<usize> {
+    let (mut i, mut quote) = (start, None);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q { quote = None; }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'=') {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if let Some(&q @ (b'"' | b'\'')) = bytes.get(i) {
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let val = &tag[val_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                if name.eq_ignore_ascii_case(attr_name) {
+                    return Some(val.to_owned());
+                }
+            }
         }
     }
     None
 }
 
-fn sync_node_state_from_attrs(node: &mut FyreSubtreeNode) {
-    if node.kind != FyreNodeKind::Element {
-        return;
+fn unwrap_zig_document_node(
+    wire_root: &WireSubtreeNode,
+) -> (FyreSubtreeNode, VmlHeadMetadata, Vec<FyreDiagnostic>) {
+    let (mut head, mut diagnostics, mut synthetic_id) = (VmlHeadMetadata::default(), Vec::new(), 1_000_000u64);
+    let top_elem = if wire_root.kind == WireNodeKind::Document {
+        wire_root.children.iter().find(|c| c.kind == WireNodeKind::Element)
+    } else {
+        Some(wire_root)
+    };
+    let Some(elem) = top_elem else {
+        return (wire_root.to_fyre(), head, diagnostics);
+    };
+    if elem.tag_name == "vml" {
+        let (mut body_node, mut fallback) = (None, Vec::new());
+        for child in &elem.children {
+            if child.kind != WireNodeKind::Element {
+                continue;
+            }
+            if child.tag_name == "head" {
+                extract_head_metadata(&child.to_fyre(), &mut head, &mut diagnostics, &mut synthetic_id);
+            } else if child.tag_name == "body" {
+                body_node = Some(child.to_fyre());
+            } else {
+                fallback.push(child.to_fyre());
+            }
+        }
+        let root = body_node.unwrap_or_else(|| {
+            if fallback.len() == 1 {
+                fallback.pop().expect("len == 1")
+            } else {
+                FyreSubtreeNode::fragment(FyreNodeId(elem.id), fallback)
+            }
+        });
+        (root, head, diagnostics)
+    } else {
+        (elem.to_fyre(), head, diagnostics)
     }
-    let inferred = infer_interaction_states(&node.attributes, node.control_state.as_ref());
-    // Preserve runtime FOCUS if `focused` attribute wasn't explicitly set to false.
-    let had_focus = node.interaction_states.contains(FyreInteractionStates::FOCUS);
-    node.interaction_states = inferred;
-    if had_focus && !node.attributes.contains_key("focused") {
-        node.interaction_states.insert(FyreInteractionStates::FOCUS);
+}
+
+fn append_head_dialect_diagnostics(
+    head: &VmlHeadMetadata,
+    active_dialect: &str,
+    diagnostics: &mut Vec<FyreDiagnostic>,
+) {
+    for link in &head.stylesheet_links {
+        if !LocalVssEngine::is_content_type_compatible(link.content_type.as_deref(), active_dialect) {
+            diagnostics.push(FyreDiagnostic::info(
+                "vss.dialect-mismatch",
+                format!("Skipping stylesheet '{}' with foreign dialect Content-Type '{}'.", link.href, link.content_type.as_deref().unwrap_or("")),
+            ));
+        }
     }
-    if let Some(checked_attr) = node.attributes.get("checked") {
-        let val = parse_bool_attr(checked_attr);
-        node.interaction_states
-            .set(FyreInteractionStates::CHECKED, val);
-        if matches!(node.control_state, Some(FyreControlState::Bool(_))) {
-            node.control_state = Some(FyreControlState::Bool(val));
+    for style in &head.inline_styles {
+        if !LocalVssEngine::is_content_type_compatible(style.content_type.as_deref(), active_dialect) {
+            diagnostics.push(FyreDiagnostic::info(
+                "vss.dialect-mismatch",
+                format!("Skipping inline <style> with foreign dialect Content-Type '{}'.", style.content_type.as_deref().unwrap_or("")),
+            ));
         }
     }
 }
 
-fn set_focus_recursive(node: &mut FyreSubtreeNode, target: Option<FyreNodeId>) -> bool {
-    let mut changed = false;
-    let should_focus = target == Some(node.id);
-    let was_focused = node.interaction_states.contains(FyreInteractionStates::FOCUS);
-    if should_focus != was_focused {
-        node.interaction_states
-            .set(FyreInteractionStates::FOCUS, should_focus);
-        changed = true;
-    }
-    for child in &mut node.children {
-        if set_focus_recursive(child, target) {
-            changed = true;
+fn ensure_inline_styles_populated(root: &mut FyreSubtreeNode) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind == FyreNodeKind::Element
+            && node.resolved_styles.is_empty()
+            && let Some(ref raw) = node.inline_style
+        {
+            let mut stmts = Vec::new();
+            for st in LocalVssParser::parse_inline_style(raw).statements {
+                match st {
+                    VssRuleStatement::Reset => stmts.clear(),
+                    VssRuleStatement::Modifier(m) => stmts.push(m),
+                }
+            }
+            node.resolved_styles = stmts;
+        }
+        for child in &mut node.children {
+            stack.push(child);
         }
     }
-    changed
+}
+
+fn overlay_resolved_styles_if_missing(
+    root: &mut FyreSubtreeNode,
+    resolved: &BTreeMap<FyreNodeId, Vec<String>>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.resolved_styles.is_empty()
+            && let Some(stmts) = resolved.get(&node.id)
+            && !stmts.is_empty()
+        {
+            node.resolved_styles.clone_from(stmts);
+        }
+        for child in &mut node.children {
+            stack.push(child);
+        }
+    }
+}
+
+fn build_interned_styles_from_tree(
+    root: &FyreSubtreeNode,
+) -> (Vec<String>, Vec<RenderOp>, BTreeMap<FyreNodeId, Vec<String>>) {
+    let (mut style_table, mut intern_map, mut ops, mut resolved_map) =
+        (Vec::new(), HashMap::new(), Vec::new(), BTreeMap::new());
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind == FyreNodeKind::Element {
+            resolved_map.insert(node.id, node.resolved_styles.clone());
+            if !node.resolved_styles.is_empty() {
+                let style_indices = node
+                    .resolved_styles
+                    .iter()
+                    .map(|s| intern_style(&mut style_table, &mut intern_map, s))
+                    .collect();
+                ops.push(RenderOp::SetInternedStyles { node_id: node.id, style_indices });
+            }
+        }
+        for child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    (style_table, ops, resolved_map)
+}
+
+fn intern_style(
+    style_table: &mut Vec<String>,
+    intern_map: &mut HashMap<String, usize>,
+    stmt: &str,
+) -> usize {
+    if let Some(&idx) = intern_map.get(stmt) {
+        idx
+    } else {
+        let idx = style_table.len();
+        style_table.push(stmt.to_owned());
+        intern_map.insert(stmt.to_owned(), idx);
+        idx
+    }
+}
+
+fn merge_wire_commit_ops(
+    wire_commit: &WireRenderCommit,
+    include_dom_ops: bool,
+    style_table: &mut Vec<String>,
+    out_ops: &mut Vec<RenderOp>,
+    mut tab: Option<&mut TabMeta>,
+) {
+    let mut intern_map: HashMap<String, usize> =
+        style_table.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect();
+
+    for op in &wire_commit.ops {
+        match op {
+            WireRenderOp::SetInternedStyles { node_id, indices } => {
+                let nid = FyreNodeId(*node_id);
+                let stmts: Vec<String> = indices
+                    .iter()
+                    .filter_map(|&idx| wire_commit.style_table.get(idx as usize).cloned())
+                    .collect();
+                push_resolved_style_op(nid, stmts, style_table, &mut intern_map, out_ops, tab.as_deref_mut());
+            }
+            WireRenderOp::SetResolvedStyles { node_id, statements } => {
+                let nid = FyreNodeId(*node_id);
+                push_resolved_style_op(nid, statements.clone().unwrap_or_default(), style_table, &mut intern_map, out_ops, tab.as_deref_mut());
+            }
+            WireRenderOp::SetControlState { node_id, state } if include_dom_ops => {
+                let nid = FyreNodeId(*node_id);
+                let attr = match state {
+                    WireControlState::Text { value, .. } => Some(("value", value.clone())),
+                    WireControlState::Checked(c) => Some(("checked", if *c { "true" } else { "false" }.to_owned())),
+                    WireControlState::Numeric { value, .. } => Some(("value", value.to_string())),
+                    WireControlState::Selection(items) => Some(("selected", items.first().cloned().unwrap_or_default())),
+                    _ => None,
+                };
+                if let Some((name, value)) = attr {
+                    out_ops.push(RenderOp::SetAttribute { node_id: nid, name: name.to_owned(), value });
+                }
+            }
+            WireRenderOp::SetAttribute { node_id, name, value } if include_dom_ops => {
+                out_ops.push(RenderOp::SetAttribute { node_id: FyreNodeId(*node_id), name: name.clone(), value: value.clone() });
+            }
+            WireRenderOp::RemoveAttribute { node_id, name } if include_dom_ops => {
+                out_ops.push(RenderOp::RemoveAttribute { node_id: FyreNodeId(*node_id), name: name.clone() });
+            }
+            WireRenderOp::SetText { node_id, text } if include_dom_ops => {
+                out_ops.push(RenderOp::SetText { node_id: FyreNodeId(*node_id), text: text.clone() });
+            }
+            WireRenderOp::RemoveNode(node_id) if include_dom_ops => {
+                out_ops.push(RenderOp::RemoveNode { node_id: FyreNodeId(*node_id) });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_resolved_style_op(
+    nid: FyreNodeId,
+    stmts: Vec<String>,
+    style_table: &mut Vec<String>,
+    intern_map: &mut HashMap<String, usize>,
+    out_ops: &mut Vec<RenderOp>,
+    tab: Option<&mut TabMeta>,
+) {
+    if stmts.is_empty() {
+        if let Some(t) = tab {
+            t.resolved_styles.insert(nid, Vec::new());
+        }
+        out_ops.push(RenderOp::ClearStyles { node_id: nid });
+    } else {
+        let style_indices = stmts.iter().map(|s| intern_style(style_table, intern_map, s)).collect();
+        if let Some(t) = tab {
+            t.resolved_styles.insert(nid, stmts);
+        }
+        out_ops.push(RenderOp::SetInternedStyles { node_id: nid, style_indices });
+    }
+}
+
+fn find_wire_node(root: &WireSubtreeNode, target_id: u64) -> Option<&WireSubtreeNode> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.id == target_id {
+            return Some(node);
+        }
+        stack.extend(node.children.iter());
+    }
+    None
+}
+
+fn collect_styled_ids_in_wire_subtree(node: &WireSubtreeNode, out: &mut Vec<FyreNodeId>) {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.resolved_style_statements.as_ref().is_some_and(|s| !s.is_empty()) {
+            let nid = FyreNodeId(cur.id);
+            if !out.contains(&nid) {
+                out.push(nid);
+            }
+        }
+        stack.extend(cur.children.iter());
+    }
+}
+
+fn normalize_wire_node_inline_styles(root: &mut WireSubtreeNode) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut states = FyreInteractionStates::NONE;
+        for (k, v) in &mut node.attributes {
+            if k == "style" && v.to_ascii_lowercase().contains("attr(") {
+                *v = normalize_ratatui_vss(v);
+            } else if k == "disabled" && crate::vml_parser::parse_bool_attr(v) {
+                states.insert(FyreInteractionStates::DISABLED);
+            } else if k == "focused" && crate::vml_parser::parse_bool_attr(v) {
+                states.insert(FyreInteractionStates::FOCUS);
+            } else if k == "checked" && crate::vml_parser::parse_bool_attr(v) {
+                states.insert(FyreInteractionStates::CHECKED);
+            }
+        }
+        node.interaction_states |= fyre_states_to_zig_bits(states);
+        stack.extend(node.children.iter_mut());
+    }
 }
