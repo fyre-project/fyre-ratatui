@@ -222,13 +222,11 @@ impl FyreClientProfile {
                 || raw_locale.to_ascii_uppercase().contains("UTF8"));
         let locale = normalize_locale(&raw_locale);
 
-        let color_scheme = match env::var("FYRE_COLOR_SCHEME")
+        let color_scheme = env::var("FYRE_COLOR_SCHEME")
             .ok()
             .and_then(|v| FyreColorScheme::from_wire(&v))
-        {
-            Some(scheme) => scheme,
-            None => FyreColorScheme::Dark,
-        };
+            .or_else(|| env::var("COLORFGBG").ok().and_then(|v| parse_colorfgbg(&v)))
+            .unwrap_or(FyreColorScheme::Dark);
 
         let reduced_motion = env::var("REDUCED_MOTION")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -332,6 +330,67 @@ impl FyreClientProfile {
 #[must_use]
 pub fn parse_accept_header(header: &str) -> Option<FyreClientProfile> {
     FyreClientProfile::parse_accept_header(header)
+}
+
+/// Parses an OSC-11 terminal background color query response (e.g., `\x1b]11;rgb:ffff/ffff/ffff\x07`
+/// or `\x1b]11;rgb:1e1e/2929/3b3b\x1b\\`) into [`FyreColorScheme::Light`] or [`FyreColorScheme::Dark`]
+/// using BT.709 relative luminance.
+#[must_use]
+pub fn parse_osc11_rgb_response(raw: &str) -> Option<FyreColorScheme> {
+    let idx = raw.find("rgb:")?;
+    let rest = &raw[idx + 4..];
+    let end = rest
+        .find(|c: char| c == '\x07' || c == '\x1b' || c.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    let spec = &rest[..end];
+    let mut parts = spec.split('/');
+    let r = parse_osc_channel(parts.next()?)?;
+    let g = parse_osc_channel(parts.next()?)?;
+    let b = parse_osc_channel(parts.next()?)?;
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luminance >= 0.5 {
+        Some(FyreColorScheme::Light)
+    } else {
+        Some(FyreColorScheme::Dark)
+    }
+}
+
+fn parse_osc_channel(hex: &str) -> Option<f64> {
+    let trimmed = hex.trim();
+    if trimmed.is_empty() || trimmed.len() > 4 {
+        return None;
+    }
+    let val = u32::from_str_radix(trimmed, 16).ok()?;
+    let max_val = (1u32 << (trimmed.len() * 4)) - 1;
+    if max_val == 0 {
+        None
+    } else {
+        Some(f64::from(val) / f64::from(max_val))
+    }
+}
+
+/// Parses a terminal `COLORFGBG` environment variable (e.g., `"15;0"` => Dark, `"0;15"` => Light).
+#[must_use]
+pub fn parse_colorfgbg(raw: &str) -> Option<FyreColorScheme> {
+    let bg_token = raw.trim().rsplit(';').next()?.trim();
+    let bg = bg_token.parse::<u8>().ok()?;
+    match bg {
+        0..=6 | 8 => Some(FyreColorScheme::Dark),
+        7 | 9..=15 => Some(FyreColorScheme::Light),
+        _ => None,
+    }
+}
+
+/// Resolves terminal color scheme with priority:
+/// `FYRE_COLOR_SCHEME` > optional OSC-11 probe result > `COLORFGBG` > [`FyreColorScheme::Dark`].
+#[must_use]
+pub fn resolve_color_scheme_with_osc11(osc11_result: Option<FyreColorScheme>) -> FyreColorScheme {
+    env::var("FYRE_COLOR_SCHEME")
+        .ok()
+        .and_then(|v| FyreColorScheme::from_wire(&v))
+        .or(osc11_result)
+        .or_else(|| env::var("COLORFGBG").ok().and_then(|v| parse_colorfgbg(&v)))
+        .unwrap_or(FyreColorScheme::Dark)
 }
 
 fn parse_bool_token(raw: &str) -> Option<bool> {

@@ -68,6 +68,14 @@ impl ShowcaseApp {
         }
 
         self.controller.sidebar_hits.clear();
+        self.controller.header_inspector_hit = None;
+        self.controller.header_preset_hit = None;
+        self.controller.compact_prev_hit = None;
+        self.controller.compact_next_hit = None;
+        self.controller.scroll_cue_hit = None;
+        self.controller.inspector_tab_hits.clear();
+        self.controller.inspector_copy_hit = None;
+        self.controller.inspector_close_hit = None;
 
         let is_wide = area.width >= SIDEBAR_BREAKPOINT_COLS;
         if is_wide {
@@ -91,14 +99,14 @@ impl ShowcaseApp {
 
             self.draw_compact_route_bar(frame, rows[0], theme);
             self.draw_header_bar(frame, rows[1], theme, false);
-            self.draw_vml_canvas(frame, rows[2]);
+            self.draw_vml_canvas(frame, rows[2], theme);
             self.draw_footer_bar(frame, rows[3], theme, false);
         }
 
-        // Persist render diagnostics back to the session store & resiliency screen.
+        // Persist render diagnostics & ARIA live announcements back to the session store.
         self.controller.commit_render_diagnostics();
 
-        // Source Inspector modal (`i` key).
+        // Source Inspector modal (`i` key or header `[i]` click).
         if self.controller.inspector_open {
             self.draw_source_inspector(frame, area, theme);
         }
@@ -138,7 +146,7 @@ impl ShowcaseApp {
             .split(area);
 
         self.draw_header_bar(frame, rows[0], theme, wide);
-        self.draw_vml_canvas(frame, rows[1]);
+        self.draw_vml_canvas(frame, rows[1], theme);
         self.draw_footer_bar(frame, rows[2], theme, wide);
     }
 
@@ -263,11 +271,38 @@ impl ShowcaseApp {
         let right_arrow = if theme.unicode { " ▶" } else { " >" };
         let prev_route = route.prev();
         let next_route = route.next();
+        let brand = "FYRE ";
+        let counter_str = format!("[{idx:02}/{total:02}] ");
+        let active_str = format!(" {} ", route.short_label());
+
+        let prev_x = area.x
+            .saturating_add(u16::try_from(brand.chars().count() + counter_str.chars().count()).unwrap_or(0));
+        let left_w = u16::try_from(left_arrow.chars().count()).unwrap_or(2);
+        let active_w = u16::try_from(active_str.chars().count()).unwrap_or(4);
+        let next_x = prev_x.saturating_add(left_w).saturating_add(active_w);
+        let right_w = u16::try_from(right_arrow.chars().count()).unwrap_or(2);
+
+        if prev_x < area.x.saturating_add(area.width) {
+            self.controller.compact_prev_hit = Some(Rect::new(
+                prev_x,
+                area.y,
+                left_w.min(area.x.saturating_add(area.width).saturating_sub(prev_x)),
+                1,
+            ));
+        }
+        if next_x < area.x.saturating_add(area.width) {
+            self.controller.compact_next_hit = Some(Rect::new(
+                next_x,
+                area.y,
+                right_w.min(area.x.saturating_add(area.width).saturating_sub(next_x)),
+                1,
+            ));
+        }
 
         let line = Line::from(vec![
-            Span::styled("FYRE ", brand_style),
+            Span::styled(brand, brand_style),
             Span::styled(
-                format!("[{idx:02}/{total:02}] "),
+                counter_str,
                 if focused {
                     Style::default()
                         .fg(theme.warning)
@@ -276,11 +311,11 @@ impl ShowcaseApp {
                     muted
                 },
             ),
-            Span::styled(left_arrow, muted),
-            Span::styled(format!(" {} ", route.short_label()), active_style),
-            Span::styled(right_arrow, muted),
+            Span::styled(left_arrow, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(active_str, active_style),
+            Span::styled(right_arrow, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
             Span::styled(
-                format!("  [{} / {}]  ([ / ] switch)", prev_route.short_label(), next_route.short_label()),
+                format!("  [{} / {}]", prev_route.short_label(), next_route.short_label()),
                 muted,
             ),
         ]);
@@ -301,7 +336,7 @@ impl ShowcaseApp {
     }
 
     fn draw_header_bar(
-        &self,
+        &mut self,
         frame: &mut Frame<'_>,
         area: Rect,
         theme: ShellTheme,
@@ -314,6 +349,15 @@ impl ShowcaseApp {
         let diff_ms = session.last_commit_ms();
         let diags = session.store.all_diagnostics().len();
         let scheme = session.client_profile.color_scheme.as_str();
+        let current_url = session.current_url.clone();
+        let cols_w = session.client_profile.cols;
+        let rows_h = session.client_profile.rows;
+        let preset_short = self
+            .controller
+            .state
+            .lock()
+            .map(|s| s.active_preset.short_label())
+            .unwrap_or("Desktop");
         let diag_style = if diags > 0 {
             Style::default()
                 .fg(theme.warning)
@@ -322,28 +366,22 @@ impl ShowcaseApp {
             Style::default().fg(theme.success)
         };
 
-        let line = Line::from(vec![
-            Span::styled(
-                format!(" {} ", route.title()),
-                Style::default()
-                    .fg(theme.fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                session.current_url.clone(),
-                Style::default().fg(theme.accent),
-            ),
-            Span::styled(" │ ", Style::default().fg(theme.border)),
-            Span::styled(
-                format!("N:{nodes} R:{rev} {diff_ms:.2}ms "),
-                Style::default().fg(theme.fg_muted),
-            ),
-            Span::styled(format!("Diags:{diags}"), diag_style),
-            Span::styled(
-                format!(" · {scheme} {}×{}", session.client_profile.cols, session.client_profile.rows),
-                Style::default().fg(theme.fg_muted),
-            ),
-        ]);
+        let preset_pill = format!(" [{preset_short}] ");
+        let insp_pill = if self.controller.inspector_open { " [i*] " } else { " [i] " };
+        let preset_w = u16::try_from(preset_pill.chars().count()).unwrap_or(10);
+        let insp_w = u16::try_from(insp_pill.chars().count()).unwrap_or(5);
+        let pills_w = preset_w.saturating_add(1).saturating_add(insp_w);
+
+        let pill_style = Style::default()
+            .fg(theme.accent_2)
+            .add_modifier(Modifier::BOLD);
+        let insp_style = if self.controller.inspector_open {
+            theme.active_pill_style()
+        } else {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        };
 
         if wide && area.height >= 3 {
             let mut block = Block::default()
@@ -355,7 +393,39 @@ impl ShowcaseApp {
             }
             let inner = block.inner(area);
             frame.render_widget(block, area);
-            frame.render_widget(Paragraph::new(line), inner);
+
+            let line = Line::from(vec![
+                Span::styled(
+                    format!(" {} ", route.title()),
+                    Style::default()
+                        .fg(theme.fg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(current_url, Style::default().fg(theme.accent)),
+                Span::styled(" │ ", Style::default().fg(theme.border)),
+                Span::styled(
+                    format!("N:{nodes} R:{rev} {diff_ms:.2}ms "),
+                    Style::default().fg(theme.fg_muted),
+                ),
+                Span::styled(format!("Diags:{diags}"), diag_style),
+                Span::styled(
+                    format!(" · {scheme} {cols_w}×{rows_h}"),
+                    Style::default().fg(theme.fg_muted),
+                ),
+            ]);
+
+            if inner.width > pills_w + 8 {
+                let left_rect = Rect::new(inner.x, inner.y, inner.width - pills_w, 1);
+                let preset_rect = Rect::new(inner.x + inner.width - pills_w, inner.y, preset_w, 1);
+                let insp_rect = Rect::new(inner.x + inner.width - insp_w, inner.y, insp_w, 1);
+                frame.render_widget(Paragraph::new(line), left_rect);
+                frame.render_widget(Paragraph::new(Line::from(Span::styled(preset_pill, pill_style))), preset_rect);
+                frame.render_widget(Paragraph::new(Line::from(Span::styled(insp_pill, insp_style))), insp_rect);
+                self.controller.header_preset_hit = Some(preset_rect);
+                self.controller.header_inspector_hit = Some(insp_rect);
+            } else {
+                frame.render_widget(Paragraph::new(line), inner);
+            }
         } else {
             let compact_line = Line::from(vec![
                 Span::styled(
@@ -365,11 +435,22 @@ impl ShowcaseApp {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("({} · N:{nodes} · D:{diags})", session.current_url),
+                    format!("({current_url} · N:{nodes} · D:{diags})"),
                     if diags > 0 { diag_style } else { Style::default().fg(theme.fg_muted) },
                 ),
             ]);
-            frame.render_widget(Paragraph::new(compact_line), Rect::new(area.x, area.y, area.width, 1));
+            if area.width > pills_w + 6 {
+                let left_rect = Rect::new(area.x, area.y, area.width - pills_w, 1);
+                let preset_rect = Rect::new(area.x + area.width - pills_w, area.y, preset_w, 1);
+                let insp_rect = Rect::new(area.x + area.width - insp_w, area.y, insp_w, 1);
+                frame.render_widget(Paragraph::new(compact_line), left_rect);
+                frame.render_widget(Paragraph::new(Line::from(Span::styled(preset_pill, pill_style))), preset_rect);
+                frame.render_widget(Paragraph::new(Line::from(Span::styled(insp_pill, insp_style))), insp_rect);
+                self.controller.header_preset_hit = Some(preset_rect);
+                self.controller.header_inspector_hit = Some(insp_rect);
+            } else {
+                frame.render_widget(Paragraph::new(compact_line), Rect::new(area.x, area.y, area.width, 1));
+            }
             if area.height >= 2 {
                 let rule = if theme.unicode {
                     "─".repeat(usize::from(area.width))
@@ -384,7 +465,7 @@ impl ShowcaseApp {
         }
     }
 
-    fn draw_vml_canvas(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    fn draw_vml_canvas(&mut self, frame: &mut Frame<'_>, area: Rect, theme: ShellTheme) {
         self.controller.content_area = area;
         let inner = if area.width > 4 {
             Rect::new(area.x + 1, area.y, area.width - 2, area.height)
@@ -398,6 +479,43 @@ impl ShowcaseApp {
             .expect("showcase tab exists")
             .clone();
         render_session(frame, inner, &session, &mut self.controller.render_ctx);
+        // Sync ARIA live region announcement immediately so footer displays it on frame 1.
+        self.controller.session_mut().aria_live_announcement = self
+            .controller
+            .render_ctx
+            .aria_live_announcements
+            .last()
+            .cloned();
+
+        // Render clickable bottom `"↓ N more lines"` scroll cue whenever content extends below viewport.
+        let remaining = self
+            .controller
+            .render_ctx
+            .max_scroll
+            .saturating_sub(self.controller.render_ctx.scroll_offset);
+        if remaining > 0 && area.height >= 2 && area.width >= 20 {
+            let arrow = if theme.unicode { "↓" } else { "v" };
+            let cue = format!(" {arrow} {remaining} more lines ");
+            let cue_w = u16::try_from(cue.chars().count())
+                .unwrap_or(16)
+                .min(area.width.saturating_sub(2));
+            let cue_rect = Rect::new(
+                area.x + area.width.saturating_sub(cue_w + 2),
+                area.y + area.height - 1,
+                cue_w,
+                1,
+            );
+            let cue_style = if theme.depth == FyreColorDepth::Mono {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(adapt_color(Color::Rgb(15, 23, 42), theme.depth))
+                    .bg(theme.warning)
+                    .add_modifier(Modifier::BOLD)
+            };
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(cue, cue_style))), cue_rect);
+            self.controller.scroll_cue_hit = Some(cue_rect);
+        }
     }
 
     fn draw_footer_bar(&self, frame: &mut Frame<'_>, area: Rect, theme: ShellTheme, wide: bool) {
@@ -407,8 +525,29 @@ impl ShowcaseApp {
         let lbl_style = Style::default().fg(theme.fg_muted);
         let dot = if theme.unicode { " · " } else { " | " };
 
-        let line = if wide {
-            Line::from(vec![
+        let aria_msg = self.controller.session().aria_live_announcement.as_deref();
+        let spans = if let Some(announcement) = aria_msg {
+            vec![
+                Span::raw(" "),
+                Span::styled(
+                    format!("ARIA: {announcement}"),
+                    Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(dot, lbl_style),
+                Span::styled("Tab", key_style),
+                Span::styled(" Focus", lbl_style),
+                Span::styled(dot, lbl_style),
+                Span::styled("[/]", key_style),
+                Span::styled(" Nav", lbl_style),
+                Span::styled(dot, lbl_style),
+                Span::styled("i", key_style),
+                Span::styled(" Src", lbl_style),
+                Span::styled(dot, lbl_style),
+                Span::styled("q", key_style),
+                Span::styled(" Quit", lbl_style),
+            ]
+        } else if wide {
+            vec![
                 Span::raw(" "),
                 Span::styled("↑/↓", key_style),
                 Span::styled(" Nav/Scroll", lbl_style),
@@ -430,9 +569,9 @@ impl ShowcaseApp {
                 Span::styled(dot, lbl_style),
                 Span::styled("q", key_style),
                 Span::styled(" Quit", lbl_style),
-            ])
+            ]
         } else {
-            Line::from(vec![
+            vec![
                 Span::styled("[/] ", key_style),
                 Span::styled("Nav  ", lbl_style),
                 Span::styled("Tab ", key_style),
@@ -445,8 +584,9 @@ impl ShowcaseApp {
                 Span::styled("Rld  ", lbl_style),
                 Span::styled("q ", key_style),
                 Span::styled("Quit", lbl_style),
-            ])
+            ]
         };
+        let line = Line::from(spans);
 
         let mut footer_style = Style::default();
         if theme.bg_bar != Color::Reset {
@@ -455,7 +595,7 @@ impl ShowcaseApp {
         frame.render_widget(Paragraph::new(line).style(footer_style), area);
     }
 
-    fn draw_source_inspector(&self, frame: &mut Frame<'_>, viewport: Rect, theme: ShellTheme) {
+    fn draw_source_inspector(&mut self, frame: &mut Frame<'_>, viewport: Rect, theme: ShellTheme) {
         let w = viewport.width.saturating_sub(6).clamp(32, 98).min(viewport.width);
         let h = viewport.height.saturating_sub(4).clamp(10, 30).min(viewport.height);
         let rect = centered_rect(viewport, w, h);
@@ -467,7 +607,7 @@ impl ShowcaseApp {
             .border_type(BorderType::Double)
             .border_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))
             .title(Line::from(Span::styled(
-                " Source Inspector (Tab/1-3 switch · ↑/↓ scroll · Esc/i close) ",
+                " Source Inspector (Tab/1-3/Click · c Copy · ↑/↓ Scroll · Esc/i Close) ",
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
@@ -490,43 +630,81 @@ impl ShowcaseApp {
             .constraints([Constraint::Length(2), Constraint::Min(1)])
             .split(inner);
 
-        let tab_pill = |tab: InspectorTab, label: &str| {
-            if self.controller.inspector_tab == tab {
-                Span::styled(format!(" {label} "), theme.active_pill_style())
-            } else {
-                Span::styled(format!(" {label} "), Style::default().fg(theme.fg_muted))
+        // Render clickable Inspector tab pills + OSC-52 [Copy] + [×] close button.
+        let tabs: [(InspectorTab, &str); 3] = [
+            (InspectorTab::Vml, " [1] VML "),
+            (InspectorTab::RatatuiVss, " [2] ratatui.vss "),
+            (InspectorTab::TokensVss, " [3] tokens.vss "),
+        ];
+        let mut cursor_x = chunks[0].x;
+        let max_x = chunks[0].x.saturating_add(chunks[0].width);
+        for (tab, label) in tabs {
+            let tw = u16::try_from(label.chars().count()).unwrap_or(10);
+            if cursor_x >= max_x {
+                break;
             }
-        };
-        let tabs_line = Line::from(vec![
-            tab_pill(InspectorTab::Vml, "[1] VML"),
-            Span::raw("  "),
-            tab_pill(InspectorTab::RatatuiVss, "[2] ratatui.vss"),
-            Span::raw("  "),
-            tab_pill(InspectorTab::TokensVss, "[3] tokens.vss"),
-        ]);
-        frame.render_widget(Paragraph::new(tabs_line), chunks[0]);
+            let draw_w = tw.min(max_x.saturating_sub(cursor_x));
+            let pill_rect = Rect::new(cursor_x, chunks[0].y, draw_w, 1);
+            let style = if self.controller.inspector_tab == tab {
+                theme.active_pill_style()
+            } else {
+                Style::default().fg(theme.fg_muted)
+            };
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(label, style))), pill_rect);
+            self.controller.inspector_tab_hits.push((pill_rect, tab));
+            cursor_x = cursor_x.saturating_add(draw_w).saturating_add(1);
+        }
 
+        let copy_label = if self.controller.inspector_copied_ticks > 0 {
+            " [Copied!] "
+        } else {
+            " [Copy] "
+        };
+        let close_label = if theme.unicode { " [×] " } else { " [X] " };
+        let copy_w = u16::try_from(copy_label.chars().count()).unwrap_or(8);
+        let close_w = u16::try_from(close_label.chars().count()).unwrap_or(5);
+        let right_needed = copy_w.saturating_add(1).saturating_add(close_w);
+        if chunks[0].width >= right_needed {
+            let copy_x = max_x.saturating_sub(right_needed);
+            let close_x = max_x.saturating_sub(close_w);
+            let copy_rect = Rect::new(copy_x, chunks[0].y, copy_w, 1);
+            let close_rect = Rect::new(close_x, chunks[0].y, close_w, 1);
+            let copy_style = if self.controller.inspector_copied_ticks > 0 {
+                Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(copy_label, copy_style))),
+                copy_rect,
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    close_label,
+                    Style::default().fg(theme.fg_muted).add_modifier(Modifier::BOLD),
+                ))),
+                close_rect,
+            );
+            self.controller.inspector_copy_hit = Some(copy_rect);
+            self.controller.inspector_close_hit = Some(close_rect);
+        }
+
+        let is_vml = self.controller.inspector_tab == InspectorTab::Vml;
         let (_label, source) = self.controller.inspector_source();
         let all_lines: Vec<Line<'static>> = source
             .lines()
             .enumerate()
             .map(|(i, content)| {
-                let num = Span::styled(
+                let mut spans = vec![Span::styled(
                     format!("{:>3} │ ", i + 1),
                     Style::default().fg(theme.fg_muted),
-                );
-                let code_color = if content.trim_start().starts_with('<')
-                    || content.trim_start().starts_with('@')
-                {
-                    theme.accent
-                } else if content.trim_start().starts_with("/*")
-                    || content.trim_start().starts_with("<!--")
-                {
-                    theme.fg_muted
+                )];
+                if is_vml {
+                    spans.extend(highlight_vml_line(content, theme));
                 } else {
-                    theme.fg
-                };
-                Line::from(vec![num, Span::styled(content.to_owned(), Style::default().fg(code_color))])
+                    spans.extend(highlight_vss_line(content, theme));
+                }
+                Line::from(spans)
             })
             .collect();
 
@@ -537,6 +715,204 @@ impl ShowcaseApp {
         let para = Paragraph::new(Text::from(all_lines)).scroll((scroll, 0));
         frame.render_widget(para, chunks[1]);
     }
+}
+
+/// Tokenized VML 2.0 syntax highlighter for the Source Inspector.
+fn highlight_vml_line(line: &str, theme: ShellTheme) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("<!--") {
+        return vec![Span::styled(
+            line.to_owned(),
+            Style::default().fg(theme.fg_muted).add_modifier(Modifier::ITALIC),
+        )];
+    }
+    if trimmed.starts_with("<!doctype") || trimmed.starts_with("<!DOCTYPE") {
+        return vec![Span::styled(
+            line.to_owned(),
+            Style::default().fg(theme.accent_2).add_modifier(Modifier::BOLD),
+        )];
+    }
+
+    let mut spans = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_tag = false;
+    let mut expecting_tag_name = false;
+
+    while i < bytes.len() {
+        if !in_tag {
+            if bytes[i] == b'<' {
+                in_tag = true;
+                expecting_tag_name = true;
+                let start = i;
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'/' || bytes[i] == b'!') {
+                    i += 1;
+                }
+                spans.push(Span::styled(
+                    line[start..i].to_owned(),
+                    Style::default().fg(theme.border),
+                ));
+            } else {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'<' {
+                    i += 1;
+                }
+                spans.push(Span::styled(line[start..i].to_owned(), Style::default().fg(theme.fg)));
+            }
+        } else if bytes[i] == b'>' || (bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'>') {
+            let start = i;
+            i += if bytes[i] == b'/' { 2 } else { 1 };
+            in_tag = false;
+            expecting_tag_name = false;
+            spans.push(Span::styled(
+                line[start..i].to_owned(),
+                Style::default().fg(theme.border),
+            ));
+        } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            spans.push(Span::styled(
+                line[start..i].to_owned(),
+                Style::default().fg(theme.success),
+            ));
+        } else if bytes[i].is_ascii_whitespace() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            spans.push(Span::raw(line[start..i].to_owned()));
+        } else if bytes[i] == b'=' {
+            spans.push(Span::styled("=".to_owned(), Style::default().fg(theme.fg_muted)));
+            i += 1;
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'=' | b'>' | b'/' | b'"' | b'\'')
+            {
+                i += 1;
+            }
+            let style = if expecting_tag_name {
+                expecting_tag_name = false;
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.warning)
+            };
+            spans.push(Span::styled(line[start..i].to_owned(), style));
+        }
+    }
+    spans
+}
+
+/// Tokenized VSS 1.0 syntax highlighter for the Source Inspector.
+fn highlight_vss_line(line: &str, theme: ShellTheme) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("/*") || trimmed.starts_with('*') || trimmed.starts_with("//") {
+        return vec![Span::styled(
+            line.to_owned(),
+            Style::default().fg(theme.fg_muted).add_modifier(Modifier::ITALIC),
+        )];
+    }
+
+    let mut spans = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            spans.push(Span::styled(
+                line[start..i].to_owned(),
+                Style::default().fg(theme.success),
+            ));
+        } else if b == b'@' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                i += 1;
+            }
+            spans.push(Span::styled(
+                line[start..i].to_owned(),
+                Style::default().fg(theme.accent_2).add_modifier(Modifier::BOLD),
+            ));
+        } else if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_') {
+                i += 1;
+            }
+            spans.push(Span::styled(
+                line[start..i].to_owned(),
+                Style::default().fg(theme.warning),
+            ));
+        } else if b == b'#' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_') {
+                i += 1;
+            }
+            spans.push(Span::styled(
+                line[start..i].to_owned(),
+                Style::default().fg(theme.ember_coral).add_modifier(Modifier::BOLD),
+            ));
+        } else if matches!(b, b'{' | b'}' | b'(' | b')' | b';' | b':') {
+            spans.push(Span::styled(
+                line[i..=i].to_owned(),
+                Style::default().fg(theme.fg_muted),
+            ));
+            i += 1;
+        } else if b.is_ascii_alphabetic() || b == b'.' || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b'.'))
+            {
+                i += 1;
+            }
+            let tok = &line[start..i];
+            let next_is_paren = i < bytes.len() && bytes[i] == b'(';
+            let style = if tok.starts_with('.') {
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+            } else if next_is_paren {
+                Style::default().fg(theme.accent)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            spans.push(Span::styled(tok.to_owned(), style));
+        } else {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                let is_special = matches!(
+                    c,
+                    b'"' | b'\'' | b'@' | b'#' | b'{' | b'}' | b'(' | b')' | b';' | b':' | b'.' | b'_'
+                ) || c.is_ascii_alphabetic()
+                    || (c == b'-' && bytes.get(i + 1) == Some(&b'-'));
+                if is_special {
+                    break;
+                }
+                i += 1;
+            }
+            spans.push(Span::styled(line[start..i].to_owned(), Style::default().fg(theme.fg)));
+        }
+    }
+    spans
 }
 
 #[derive(Debug, Clone, Copy)]

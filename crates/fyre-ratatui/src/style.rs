@@ -1,11 +1,362 @@
 //! Authentic Ratatui VSS modifier parser, color-depth adapter, and style resolver.
 
-use fyre_bridge::{FyreColorDepth, FyreDiagnostic, FyreNodeId};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use fyre_bridge::{FyreColorDepth, FyreDiagnostic, FyreNodeId, diag_codes};
 use ratatui::layout::{Alignment, Constraint};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{BorderType, Padding};
 
 use crate::store::StoredNode;
+
+/// Maximum UTF-8 byte length permitted for an inline `style="..."` attribute (32 KiB).
+pub const MAX_INLINE_STYLE_BYTES: usize = 32 * 1024;
+/// Maximum number of VSS modifier statements applied per node before capping (`FYRE-MOD-004`).
+pub const MAX_MODIFIERS_PER_NODE: usize = 128;
+/// Maximum entries in the generation-invalidated LRU modifier resolution cache.
+pub const MODIFIER_CACHE_CAPACITY: usize = 512;
+
+/// Callback invoked for custom VSS modifiers registered on [`ModifierRegistry`].
+pub type CustomModifierFn =
+    Arc<dyn Fn(&str, &mut RatatuiResolvedStyle) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone)]
+struct RegisteredModifier {
+    allowed_tags: Option<Vec<String>>,
+    handler: CustomModifierFn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StyleCacheKey {
+    generation: u64,
+    tag: String,
+    statements: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct StyleCacheEntry {
+    style: RatatuiResolvedStyle,
+    diagnostics: Vec<FyreDiagnostic>,
+}
+
+struct LruStyleCache {
+    capacity: usize,
+    generation: u64,
+    map: HashMap<StyleCacheKey, StyleCacheEntry>,
+    order: VecDeque<StyleCacheKey>,
+    hits: u64,
+    misses: u64,
+}
+
+impl LruStyleCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            generation: 0,
+            map: HashMap::with_capacity(capacity.min(512)),
+            order: VecDeque::with_capacity(capacity.min(512)),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn ensure_generation(&mut self, gen_id: u64) {
+        if self.generation != gen_id {
+            self.map.clear();
+            self.order.clear();
+            self.generation = gen_id;
+        }
+    }
+
+    fn get(&mut self, key: &StyleCacheKey) -> Option<StyleCacheEntry> {
+        self.ensure_generation(key.generation);
+        if let Some(entry) = self.map.get(key).cloned() {
+            self.hits = self.hits.saturating_add(1);
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            Some(entry)
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    fn insert(&mut self, key: StyleCacheKey, value: StyleCacheEntry) {
+        self.ensure_generation(key.generation);
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        } else if self.order.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+/// Public custom VSS modifier registry paired with a 512-entry generation-invalidated LRU cache.
+#[derive(Clone)]
+pub struct ModifierRegistry {
+    custom: Arc<RwLock<BTreeMap<String, RegisteredModifier>>>,
+    generation: Arc<AtomicU64>,
+    cache: Arc<Mutex<LruStyleCache>>,
+}
+
+impl std::fmt::Debug for ModifierRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModifierRegistry")
+            .field("generation", &self.generation())
+            .field("custom_modifiers", &self.custom_modifier_names())
+            .field("cache_len", &self.cache_len())
+            .finish()
+    }
+}
+
+impl Default for ModifierRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModifierRegistry {
+    /// Creates a new [`ModifierRegistry`] with a 512-entry generation-invalidated LRU cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            custom: Arc::new(RwLock::new(BTreeMap::new())),
+            generation: Arc::new(AtomicU64::new(1)),
+            cache: Arc::new(Mutex::new(LruStyleCache::new(MODIFIER_CACHE_CAPACITY))),
+        }
+    }
+
+    /// Registers a global custom VSS modifier (invalidating cached style generations).
+    pub fn register_modifier<F>(&self, name: impl Into<String>, handler: F)
+    where
+        F: Fn(&str, &mut RatatuiResolvedStyle) -> Result<(), String> + Send + Sync + 'static,
+    {
+        let key = name.into().trim().to_ascii_lowercase();
+        if let Ok(mut guard) = self.custom.write() {
+            guard.insert(key, RegisteredModifier { allowed_tags: None, handler: Arc::new(handler) });
+        }
+        self.invalidate_cache();
+    }
+
+    /// Registers a context-restricted custom VSS modifier that emits `FYRE-MOD-003` when used
+    /// on an element tag outside `allowed_tags`.
+    pub fn register_context_modifier<F>(
+        &self,
+        name: impl Into<String>,
+        allowed_tags: &[&str],
+        handler: F,
+    ) where
+        F: Fn(&str, &mut RatatuiResolvedStyle) -> Result<(), String> + Send + Sync + 'static,
+    {
+        let key = name.into().trim().to_ascii_lowercase();
+        let tags: Vec<String> = allowed_tags.iter().copied().map(str::to_owned).collect();
+        if let Ok(mut guard) = self.custom.write() {
+            guard.insert(
+                key,
+                RegisteredModifier { allowed_tags: Some(tags), handler: Arc::new(handler) },
+            );
+        }
+        self.invalidate_cache();
+    }
+
+    /// Unregisters a custom VSS modifier and bumps the cache generation.
+    pub fn unregister_modifier(&self, name: &str) -> bool {
+        let key = name.trim().to_ascii_lowercase();
+        let removed = self
+            .custom
+            .write()
+            .map(|mut g| g.remove(&key).is_some())
+            .unwrap_or(false);
+        if removed {
+            self.invalidate_cache();
+        }
+        removed
+    }
+
+    /// Returns all registered custom modifier names.
+    #[must_use]
+    pub fn custom_modifier_names(&self) -> Vec<String> {
+        self.custom
+            .read()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns the current cache invalidation generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Increments the cache generation and clears the LRU cache.
+    pub fn invalidate_cache(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut c) = self.cache.lock() {
+            c.clear();
+        }
+    }
+
+    /// Returns the current number of entries held in the 512-entry LRU cache.
+    #[must_use]
+    pub fn cache_len(&self) -> usize {
+        self.cache.lock().map(|c| c.map.len()).unwrap_or(0)
+    }
+
+    /// Returns `(hits, misses)` telemetry counters for the LRU modifier cache.
+    #[must_use]
+    pub fn cache_stats(&self) -> (u64, u64) {
+        self.cache.lock().map(|c| (c.hits, c.misses)).unwrap_or((0, 0))
+    }
+
+    /// Probes whether `query` is a valid built-in or custom modifier signature.
+    #[must_use]
+    pub fn probe_signature(&self, query: &str) -> bool {
+        let mut dummy = RatatuiResolvedStyle::default();
+        let mut diags = Vec::new();
+        let stmts = split_modifier_statements(query);
+        if stmts.is_empty() {
+            return false;
+        }
+        self.apply_modifiers(&stmts, None, &mut dummy, None, &mut diags);
+        diags.is_empty()
+    }
+
+    /// Resolves complete styles for `node` using the 512-entry generation-invalidated LRU cache,
+    /// enforcing the 32 KiB inline style cap and 128-modifier cap (`FYRE-MOD-004`).
+    #[must_use]
+    pub fn resolve_node_style(
+        &self,
+        node: &StoredNode,
+        diagnostics: &mut Vec<FyreDiagnostic>,
+    ) -> RatatuiResolvedStyle {
+        let mut resolved = RatatuiResolvedStyle::default();
+        apply_element_attributes(node, &mut resolved, diagnostics);
+
+        let statements: Vec<String> = if !node.resolved_styles.is_empty() {
+            node.resolved_styles.clone()
+        } else if let Some(ref inline) = node.inline_style {
+            if inline.len() > MAX_INLINE_STYLE_BYTES {
+                diagnostics.push(
+                    FyreDiagnostic::warning(
+                        diag_codes::MOD_LIMIT_EXCEEDED,
+                        format!(
+                            "Inline style on <{}> exceeded 32 KiB limit ({} bytes > {} bytes); ignoring inline style.",
+                            node.tag,
+                            inline.len(),
+                            MAX_INLINE_STYLE_BYTES
+                        ),
+                    )
+                    .with_node(node.id),
+                );
+                return resolved;
+            }
+            split_modifier_statements(inline)
+        } else {
+            return resolved;
+        };
+
+        if statements.is_empty() {
+            return resolved;
+        }
+
+        let key = StyleCacheKey {
+            generation: self.generation(),
+            tag: node.tag.clone(),
+            statements: statements.clone(),
+        };
+        if let Ok(mut cache) = self.cache.lock()
+            && let Some(hit) = cache.get(&key)
+        {
+            resolved.merge_from(&hit.style);
+            for d in hit.diagnostics {
+                diagnostics.push(d.with_node(node.id));
+            }
+            return resolved;
+        }
+
+        let mut mod_style = RatatuiResolvedStyle::default();
+        let mut mod_diags = Vec::new();
+        self.apply_modifiers(&statements, Some(&node.tag), &mut mod_style, None, &mut mod_diags);
+
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.insert(
+                key,
+                StyleCacheEntry { style: mod_style.clone(), diagnostics: mod_diags.clone() },
+            );
+        }
+
+        resolved.merge_from(&mod_style);
+        for d in mod_diags {
+            diagnostics.push(d.with_node(node.id));
+        }
+        resolved
+    }
+
+    /// Parses and applies modifier statements using built-in + custom modifiers with context and
+    /// 128-modifier cap enforcement.
+    pub fn apply_modifiers(
+        &self,
+        statements: &[String],
+        node_tag: Option<&str>,
+        target: &mut RatatuiResolvedStyle,
+        node_id: Option<FyreNodeId>,
+        diagnostics: &mut Vec<FyreDiagnostic>,
+    ) {
+        let mut applied = 0usize;
+        for raw_stmt in statements {
+            if raw_stmt.len() > MAX_INLINE_STYLE_BYTES {
+                push_warn(
+                    diagnostics,
+                    node_id,
+                    diag_codes::MOD_LIMIT_EXCEEDED,
+                    format!(
+                        "Modifier payload exceeded 32 KiB cap ({} bytes > {}).",
+                        raw_stmt.len(),
+                        MAX_INLINE_STYLE_BYTES
+                    ),
+                );
+                continue;
+            }
+            for stmt in split_modifier_statements(raw_stmt) {
+                if applied >= MAX_MODIFIERS_PER_NODE {
+                    push_warn(
+                        diagnostics,
+                        node_id,
+                        diag_codes::MOD_LIMIT_EXCEEDED,
+                        format!(
+                            "Node exceeded maximum of {MAX_MODIFIERS_PER_NODE} VSS modifiers; ignoring trailing modifiers."
+                        ),
+                    );
+                    return;
+                }
+                applied += 1;
+                apply_single_modifier_with_registry(
+                    &stmt,
+                    node_tag,
+                    target,
+                    node_id,
+                    Some(self),
+                    diagnostics,
+                );
+            }
+        }
+    }
+}
 
 /// Dimension sizing mode parsed from `width(...)` / `height(...)` modifiers or attributes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +544,41 @@ pub struct RatatuiResolvedStyle {
 }
 
 impl RatatuiResolvedStyle {
+    /// Overlays non-`None` fields and modifier flags from `other` onto `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.fg.is_some() { self.fg = other.fg; }
+        if other.bg.is_some() { self.bg = other.bg; }
+        if !other.add_modifiers.is_empty() {
+            self.add_modifiers.insert(other.add_modifiers);
+            self.sub_modifiers.remove(other.add_modifiers);
+        }
+        if !other.sub_modifiers.is_empty() {
+            self.sub_modifiers.insert(other.sub_modifiers);
+            self.add_modifiers.remove(other.sub_modifiers);
+        }
+        if other.border.is_some() { self.border = other.border; }
+        if other.border_fg.is_some() { self.border_fg = other.border_fg; }
+        if other.border_bg.is_some() { self.border_bg = other.border_bg; }
+        if other.title.is_some() { self.title.clone_from(&other.title); }
+        if other.title_alignment.is_some() { self.title_alignment = other.title_alignment; }
+        if other.padding.is_some() { self.padding = other.padding; }
+        if other.width.is_some() { self.width = other.width; }
+        if other.height.is_some() { self.height = other.height; }
+        if other.align.is_some() { self.align = other.align; }
+        if other.focus_fg.is_some() { self.focus_fg = other.focus_fg; }
+        if other.focus_bg.is_some() { self.focus_bg = other.focus_bg; }
+        if other.focus_border.is_some() { self.focus_border = other.focus_border; }
+        if other.gap.is_some() { self.gap = other.gap; }
+        if other.highlight_fg.is_some() { self.highlight_fg = other.highlight_fg; }
+        if other.highlight_bg.is_some() { self.highlight_bg = other.highlight_bg; }
+        if other.highlight_symbol.is_some() {
+            self.highlight_symbol.clone_from(&other.highlight_symbol);
+        }
+        if other.gauge_fg.is_some() { self.gauge_fg = other.gauge_fg; }
+        if other.gauge_bg.is_some() { self.gauge_bg = other.gauge_bg; }
+        if other.wrap.is_some() { self.wrap = other.wrap; }
+    }
+
     /// Builds a native Ratatui [`Style`] adapted for focus state and terminal [`FyreColorDepth`].
     #[must_use]
     pub fn to_ratatui_style(&self, focused: bool, depth: FyreColorDepth) -> Style {
@@ -617,10 +1003,37 @@ pub fn resolve_node_style(
     apply_element_attributes(node, &mut resolved, diagnostics);
 
     if !node.resolved_styles.is_empty() {
-        parse_and_apply_modifiers(&node.resolved_styles, &mut resolved, Some(node.id), diagnostics);
+        parse_and_apply_modifiers_for_tag(
+            &node.resolved_styles,
+            Some(&node.tag),
+            &mut resolved,
+            Some(node.id),
+            diagnostics,
+        );
     } else if let Some(ref inline) = node.inline_style {
+        if inline.len() > MAX_INLINE_STYLE_BYTES {
+            diagnostics.push(
+                FyreDiagnostic::warning(
+                    diag_codes::MOD_LIMIT_EXCEEDED,
+                    format!(
+                        "Inline style on <{}> exceeded 32 KiB limit ({} bytes > {} bytes); ignoring inline style.",
+                        node.tag,
+                        inline.len(),
+                        MAX_INLINE_STYLE_BYTES
+                    ),
+                )
+                .with_node(node.id),
+            );
+            return resolved;
+        }
         let stmts = split_modifier_statements(inline);
-        parse_and_apply_modifiers(&stmts, &mut resolved, Some(node.id), diagnostics);
+        parse_and_apply_modifiers_for_tag(
+            &stmts,
+            Some(&node.tag),
+            &mut resolved,
+            Some(node.id),
+            diagnostics,
+        );
     }
 
     resolved
@@ -639,7 +1052,7 @@ pub fn apply_element_attributes(
         } else {
             diagnostics.push(
                 FyreDiagnostic::warning(
-                    "ratatui.invalid-color",
+                    diag_codes::ATTR_SANITIZED,
                     format!("Invalid foreground color attribute fg=\"{fg}\"."),
                 )
                 .with_node(node.id),
@@ -652,7 +1065,7 @@ pub fn apply_element_attributes(
         } else {
             diagnostics.push(
                 FyreDiagnostic::warning(
-                    "ratatui.invalid-color",
+                    diag_codes::ATTR_SANITIZED,
                     format!("Invalid background color attribute bg=\"{bg}\"."),
                 )
                 .with_node(node.id),
@@ -665,7 +1078,7 @@ pub fn apply_element_attributes(
         } else {
             diagnostics.push(
                 FyreDiagnostic::warning(
-                    "ratatui.invalid-color",
+                    diag_codes::ATTR_SANITIZED,
                     format!("Invalid border color attribute \"{bfg}\"."),
                 )
                 .with_node(node.id),
@@ -682,7 +1095,7 @@ pub fn apply_element_attributes(
         } else {
             diagnostics.push(
                 FyreDiagnostic::warning(
-                    "ratatui.invalid-border",
+                    diag_codes::ATTR_SANITIZED,
                     format!("Invalid border attribute value \"{border}\"."),
                 )
                 .with_node(node.id),
@@ -756,17 +1169,53 @@ pub fn apply_element_attributes(
 }
 
 /// Parses and applies a list of VSS modifier statements (each potentially containing `.dot()` chains
-/// or `;` separators) onto `target`. Records non-fatal [`FyreDiagnostic`] warnings for any unknown
-/// modifier or invalid argument and never panics.
+/// or `;` separators) onto `target`. Records non-fatal [`FyreDiagnostic`] warnings (`FYRE-MOD-*`)
+/// for any unknown modifier, invalid argument, context mismatch, or cap violation and never panics.
 pub fn parse_and_apply_modifiers(
     statements: &[String],
     target: &mut RatatuiResolvedStyle,
     node_id: Option<FyreNodeId>,
     diagnostics: &mut Vec<FyreDiagnostic>,
 ) {
+    parse_and_apply_modifiers_for_tag(statements, None, target, node_id, diagnostics);
+}
+
+fn parse_and_apply_modifiers_for_tag(
+    statements: &[String],
+    node_tag: Option<&str>,
+    target: &mut RatatuiResolvedStyle,
+    node_id: Option<FyreNodeId>,
+    diagnostics: &mut Vec<FyreDiagnostic>,
+) {
+    let mut applied = 0usize;
     for raw_stmt in statements {
+        if raw_stmt.len() > MAX_INLINE_STYLE_BYTES {
+            push_warn(
+                diagnostics,
+                node_id,
+                diag_codes::MOD_LIMIT_EXCEEDED,
+                format!(
+                    "Modifier payload exceeded 32 KiB cap ({} bytes > {}).",
+                    raw_stmt.len(),
+                    MAX_INLINE_STYLE_BYTES
+                ),
+            );
+            continue;
+        }
         for stmt in split_modifier_statements(raw_stmt) {
-            apply_single_modifier(&stmt, target, node_id, diagnostics);
+            if applied >= MAX_MODIFIERS_PER_NODE {
+                push_warn(
+                    diagnostics,
+                    node_id,
+                    diag_codes::MOD_LIMIT_EXCEEDED,
+                    format!(
+                        "Node exceeded maximum of {MAX_MODIFIERS_PER_NODE} VSS modifiers; ignoring trailing modifiers."
+                    ),
+                );
+                return;
+            }
+            applied += 1;
+            apply_single_modifier_with_registry(&stmt, node_tag, target, node_id, None, diagnostics);
         }
     }
 }
@@ -784,10 +1233,44 @@ pub fn probe_modifier_signature(query: &str) -> bool {
     diags.is_empty()
 }
 
-fn apply_single_modifier(
+fn check_builtin_modifier_context(
+    mod_name: &str,
+    node_tag: Option<&str>,
+    node_id: Option<FyreNodeId>,
+    diagnostics: &mut Vec<FyreDiagnostic>,
+) {
+    let Some(tag) = node_tag else { return };
+    let mismatch_expected: Option<&str> = match mod_name {
+        "gauge_fg" | "gauge-fg" | "gauge_bg" | "gauge-bg" | "gauge_style" => {
+            let ok = matches!(
+                tag,
+                "Gauge" | "LineGauge" | "ProgressBar" | "ProgressView" | "Sparkline" | "BarChart"
+            );
+            (!ok).then_some("Gauge/LineGauge/ProgressBar/Sparkline/BarChart")
+        }
+        "highlight_fg" | "highlight-fg" | "highlight_bg" | "highlight-bg" | "highlight_style"
+        | "highlight_symbol" | "highlight-symbol" => {
+            let ok = matches!(tag, "List" | "Table" | "Tabs");
+            (!ok).then_some("List/Table/Tabs")
+        }
+        _ => None,
+    };
+    if let Some(expected) = mismatch_expected {
+        push_warn(
+            diagnostics,
+            node_id,
+            diag_codes::MOD_CONTEXT_MISMATCH,
+            format!("Modifier '{mod_name}()' is context-specific to {expected}, not <{tag}>."),
+        );
+    }
+}
+
+fn apply_single_modifier_with_registry(
     stmt: &str,
+    node_tag: Option<&str>,
     target: &mut RatatuiResolvedStyle,
     node_id: Option<FyreNodeId>,
+    registry: Option<&ModifierRegistry>,
     diagnostics: &mut Vec<FyreDiagnostic>,
 ) {
     let trimmed = stmt.trim();
@@ -805,7 +1288,7 @@ fn apply_single_modifier(
             push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-syntax",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Unclosed modifier parenthesis in '{trimmed}'."),
             );
             return;
@@ -818,13 +1301,47 @@ fn apply_single_modifier(
     let name = name_raw.trim().to_ascii_lowercase();
     let args = args_raw.map(str::trim).unwrap_or("");
 
+    // Check registered custom modifiers first so apps can extend or override modifiers cleanly.
+    if let Some(reg) = registry
+        && let Ok(guard) = reg.custom.read()
+        && let Some(custom) = guard.get(&name).cloned()
+    {
+        drop(guard);
+        if let Some(ref allowed) = custom.allowed_tags
+            && let Some(tag) = node_tag
+            && !allowed.iter().any(|t| t == tag)
+        {
+            push_warn(
+                diagnostics,
+                node_id,
+                diag_codes::MOD_CONTEXT_MISMATCH,
+                format!(
+                    "Custom modifier '{name}()' is restricted to {:?}, not <{tag}>.",
+                    allowed
+                ),
+            );
+            return;
+        }
+        if let Err(err) = (custom.handler)(args, target) {
+            push_warn(
+                diagnostics,
+                node_id,
+                diag_codes::MOD_INVALID_ARG,
+                format!("Custom modifier '{name}({args})' failed: {err}"),
+            );
+        }
+        return;
+    }
+
+    check_builtin_modifier_context(&name, node_tag, node_id, diagnostics);
+
     match name.as_str() {
         "fg" => match parse_color(args) {
             Some(c) => target.fg = Some(c),
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid fg() color argument '{args}'."),
             ),
         },
@@ -833,7 +1350,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid bg() color argument '{args}'."),
             ),
         },
@@ -900,7 +1417,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid border() argument '{args}'."),
             ),
         },
@@ -909,7 +1426,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid border_fg() color argument '{args}'."),
             ),
         },
@@ -918,7 +1435,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid border_bg() color argument '{args}'."),
             ),
         },
@@ -930,7 +1447,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid title_alignment() argument '{args}'."),
             ),
         },
@@ -939,7 +1456,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid padding() argument '{args}'."),
             ),
         },
@@ -948,7 +1465,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid width() argument '{args}'."),
             ),
         },
@@ -957,7 +1474,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid height() argument '{args}'."),
             ),
         },
@@ -966,7 +1483,7 @@ fn apply_single_modifier(
             Err(_) => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid min_width() argument '{args}'."),
             ),
         },
@@ -975,7 +1492,7 @@ fn apply_single_modifier(
             Err(_) => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid max_width() argument '{args}'."),
             ),
         },
@@ -984,7 +1501,7 @@ fn apply_single_modifier(
             Err(_) => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid min_height() argument '{args}'."),
             ),
         },
@@ -993,7 +1510,7 @@ fn apply_single_modifier(
             Err(_) => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid max_height() argument '{args}'."),
             ),
         },
@@ -1003,7 +1520,7 @@ fn apply_single_modifier(
             _ => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid flex() argument '{args}'."),
             ),
         },
@@ -1012,7 +1529,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid align() argument '{args}'."),
             ),
         },
@@ -1021,7 +1538,7 @@ fn apply_single_modifier(
             Err(_) => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid gap() argument '{args}'."),
             ),
         },
@@ -1030,7 +1547,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid focus_fg() color argument '{args}'."),
             ),
         },
@@ -1039,7 +1556,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid focus_bg() color argument '{args}'."),
             ),
         },
@@ -1048,7 +1565,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid focus_border() color argument '{args}'."),
             ),
         },
@@ -1057,7 +1574,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid highlight_fg() color argument '{args}'."),
             ),
         },
@@ -1066,7 +1583,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid highlight_bg() color argument '{args}'."),
             ),
         },
@@ -1078,7 +1595,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid gauge_fg() color argument '{args}'."),
             ),
         },
@@ -1087,7 +1604,7 @@ fn apply_single_modifier(
             None => push_warn(
                 diagnostics,
                 node_id,
-                "ratatui.invalid-modifier-arg",
+                diag_codes::MOD_INVALID_ARG,
                 format!("Invalid gauge_bg() color argument '{args}'."),
             ),
         },
@@ -1102,7 +1619,7 @@ fn apply_single_modifier(
         _ => push_warn(
             diagnostics,
             node_id,
-            "ratatui.unknown-modifier",
+            diag_codes::MOD_UNKNOWN,
             format!("Unknown Ratatui VSS modifier '{trimmed}'."),
         ),
     }
@@ -1126,7 +1643,7 @@ fn apply_optional_bool_mod(
         _ => push_warn(
             diagnostics,
             node_id,
-            "ratatui.invalid-modifier-arg",
+            diag_codes::MOD_INVALID_ARG,
             format!("Invalid boolean argument '{args}' for {mod_name}()."),
         ),
     }

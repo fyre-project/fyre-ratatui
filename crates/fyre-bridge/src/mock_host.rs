@@ -10,17 +10,23 @@ use std::sync::{Arc, Mutex};
 use crate::ffi::{
     self, CRANE_EVENT_CONNECTION_STATE, CRANE_EVENT_CONSOLE, CRANE_EVENT_DIALOG_REQUEST,
     CRANE_EVENT_FONT_FACE, CRANE_EVENT_NAVIGATION, CRANE_EVENT_NAVIGATION_FAILURE,
-    CRANE_EVENT_RENDER_COMMIT, CRANE_HOST_MODE_LOCAL_VML, CRANE_MOCK_OK, CRANE_QUERY_TAB_HISTORY,
-    CRANE_QUERY_TAB_TREE, CraneBytes, CraneMockHost, CraneMockHostOptions, CraneOwnedBytes,
-    OwnedBytes,
+    CRANE_EVENT_RENDER_COMMIT, CRANE_HOST_MODE_LOCAL_VML, CRANE_MOCK_OK, CRANE_QUERY_CAPABILITY_IDS,
+    CRANE_QUERY_DEVTOOLS_INFO, CRANE_QUERY_DIALECT_MANIFEST, CRANE_QUERY_TAB_HISTORY,
+    CRANE_QUERY_TAB_TREE, CRANE_WIRE_KIND_DIALECT_MANIFEST, CraneBytes, CraneMockHost,
+    CraneMockHostOptions, CraneOwnedBytes, OwnedBytes,
 };
+use crate::geometry::FyreViewportMetrics;
+use crate::json::map_to_json;
 use crate::profile::FyreClientProfile;
 use crate::types::{
-    FyreConnectionState, FyreDiagnostic, FyreDialogKind, FyreDialogRequest, FyreDialogResponse,
-    FyreInputEvent, FyreInteractionStates, FyreLifecyclePresentation, FyreLifecycleTemplate,
-    FyreLifecycleTemplateKind, FyreLifecycleTemplateStore, FyreLifecycleTemplateTier,
-    FyreNavigationEvent, FyreNodeId, FyreNodeKind, FyreSubtreeNode, FyreTabId, RenderCommit,
-    RenderOp,
+    FyreConnectionState, FyreConsoleLevel, FyreConsoleMessage, FyreDevToolsInfo,
+    FyreDevToolsOptions, FyreDiagnostic, FyreDialectManifest, FyreDialogKind, FyreDialogRequest,
+    FyreDialogResponse, FyreInputEvent, FyreInteractionStates, FyreLifecyclePresentation,
+    FyreLifecycleTemplate, FyreLifecycleTemplateKind, FyreLifecycleTemplateStore,
+    FyreLifecycleTemplateTier, FyreMemoryPressureLevel, FyreNavigationEvent, FyreNavigationKind,
+    FyreNodeId, FyreNodeKind, FyrePresentationHint, FyreReachabilityState, FyreScrollAnchor,
+    FyreSubtreeNode, FyreTabId, FyreUserPreferences, RenderCommit, RenderOp,
+    validate_custom_event_json,
 };
 use crate::vml_parser::{VmlHeadMetadata, extract_head_metadata};
 use crate::vss::{
@@ -31,9 +37,17 @@ use crate::wire::{
     WireClientProfile, WireControlState, WireDialogRequest, WireDialogResponse, WireInputEvent,
     WireNavigationEvent, WireNavigationFailure, WireNodeKind, WireReader, WireRenderCommit,
     WireRenderOp, WireSubtreeNode, WireTabHistory, WireWriter, encode_client_profile,
-    encode_ops_list, fyre_states_to_zig_bits,
+    encode_ops_list, fyre_states_to_zig_bits, zig_bits_to_fyre_states,
 };
 use crate::{FYRE_DIALECT, VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
+
+/// Callback signature invoked when JS/host invokes a registered native capability.
+pub type CapabilityHookFn =
+    Arc<dyn Fn(&str, &str, &str) -> Result<String, String> + Send + Sync>;
+
+/// Callback signature invoked when JS/host invokes a registered native function on a node.
+pub type NativeFunctionHookFn =
+    Arc<dyn Fn(FyreTabId, FyreNodeId, &str, &str) -> Result<String, String> + Send + Sync>;
 
 /// Unified host event delivered over [`FyreHost::subscribe_events`] for Ratatui event loops.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +60,10 @@ pub enum FyreHostEvent {
         tab_id: FyreTabId,
         active: Option<(FyreLifecycleTemplate, FyreLifecycleTemplateTier)>,
     },
+    /// Console message surfaced from `CRANE_EVENT_CONSOLE` (`FYRE-CONSOLE-001`).
+    Console(FyreConsoleMessage),
+    /// Host-level diagnostic event (e.g., `FYRE-EVT-001` on invalid CustomEvent JSON).
+    Diagnostic { tab_id: Option<FyreTabId>, diagnostic: FyreDiagnostic },
 }
 
 /// Response returned by a registered route handler in [`LocalVmlMockHost`].
@@ -81,16 +99,91 @@ pub trait FyreHost {
     fn navigate(&mut self, tab_id: FyreTabId, url: &str);
     fn go_back(&mut self, tab_id: FyreTabId) -> bool;
     fn go_forward(&mut self, tab_id: FyreTabId) -> bool;
+    fn go_history(&mut self, tab_id: FyreTabId, delta: isize) -> bool {
+        if delta < 0 {
+            let mut moved = false;
+            for _ in 0..delta.unsigned_abs() {
+                if self.go_back(tab_id) {
+                    moved = true;
+                } else {
+                    break;
+                }
+            }
+            moved
+        } else if delta > 0 {
+            let mut moved = false;
+            for _ in 0..delta.unsigned_abs() {
+                if self.go_forward(tab_id) {
+                    moved = true;
+                } else {
+                    break;
+                }
+            }
+            moved
+        } else {
+            false
+        }
+    }
     fn reload(&mut self, tab_id: FyreTabId);
     fn pop_to_root(&mut self, tab_id: FyreTabId) -> bool;
+    fn request_resync(&mut self, _tab_id: FyreTabId) {}
     fn dispatch_input(&mut self, tab_id: FyreTabId, event: FyreInputEvent);
     fn respond_dialog(&mut self, request_id: u64, response: FyreDialogResponse) -> bool;
     fn sync_client_profile(&mut self, profile: FyreClientProfile);
     fn client_profile(&self) -> &FyreClientProfile;
+    fn set_preferences(&mut self, _prefs: FyreUserPreferences) {}
+    fn notify_memory_pressure(&mut self, _level: FyreMemoryPressureLevel) {}
+    fn flush_storage(&mut self) {}
+    fn set_network_reachability(&mut self, _state: FyreReachabilityState) {}
+    fn set_viewport(&mut self, _tab_id: FyreTabId, _metrics: FyreViewportMetrics) {}
+    fn set_visibility(&mut self, _tab_id: FyreTabId, _visible: bool) {}
+    fn register_capability_id(&mut self, _capability_id: &str) {}
+    fn unregister_capability_id(&mut self, _capability_id: &str) {}
+    fn set_capability_hook(&mut self, _hook: Option<CapabilityHookFn>) {}
+    fn invoke_capability(
+        &self,
+        _capability_id: &str,
+        _method: &str,
+        _payload_json: &str,
+    ) -> Result<String, String> {
+        Err("capability invocation unsupported by host".to_owned())
+    }
+    fn set_native_function_hook(&mut self, _hook: Option<NativeFunctionHookFn>) {}
+    fn invoke_native_function(
+        &self,
+        _tab_id: FyreTabId,
+        _node_id: FyreNodeId,
+        _fn_name: &str,
+        _arg_json: &str,
+    ) -> Result<String, String> {
+        Err("native function invocation unsupported by host".to_owned())
+    }
+    fn register_dialect_manifest(&mut self, _manifest: &FyreDialectManifest) -> bool {
+        false
+    }
+    fn start_devtools(&mut self, _options: &FyreDevToolsOptions) -> Result<FyreDevToolsInfo, String> {
+        Err("devtools unsupported by host".to_owned())
+    }
+    fn stop_devtools(&mut self) {}
+    fn load_vml_with_hint(
+        &mut self,
+        _tab_id: FyreTabId,
+        _url: &str,
+        _vml: &str,
+        _hint: FyrePresentationHint,
+    ) -> bool {
+        false
+    }
+    fn same_document_replace(&mut self, tab_id: FyreTabId, url: &str, vml: &str) -> bool {
+        self.load_vml_with_hint(tab_id, url, vml, FyrePresentationHint::Replace)
+    }
     fn node_snapshot(&self, tab_id: FyreTabId) -> Option<FyreSubtreeNode>;
     fn connection_state(&self, tab_id: FyreTabId) -> Option<FyreConnectionState>;
     fn pending_dialogs(&self) -> Vec<FyreDialogRequest>;
     fn lifecycle_templates(&self) -> &FyreLifecycleTemplateStore;
+    fn lifecycle_templates_mut(&mut self) -> Option<&mut FyreLifecycleTemplateStore> {
+        None
+    }
     fn subscribe_commits(&mut self) -> Receiver<RenderCommit>;
     fn subscribe_events(&mut self) -> Receiver<FyreHostEvent>;
 }
@@ -140,6 +233,14 @@ struct ProbeCtx {
     probe: SignatureProbe,
 }
 
+struct CapabilityHookCtx {
+    hook: CapabilityHookFn,
+}
+
+struct NativeFunctionHookCtx {
+    hook: NativeFunctionHookFn,
+}
+
 /// Safe RAII wrapper around Zig's `*mut CraneMockHost`.
 struct CraneHostHandle(*mut CraneMockHost);
 
@@ -150,10 +251,13 @@ unsafe impl Sync for CraneHostHandle {}
 impl Drop for CraneHostHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: Clear callback delegate before destroying host so no callback can fire
-            // during or after `EventSink` teardown.
+            // SAFETY: Clear callback delegate & hooks before destroying host so no callback can
+            // fire during or after `EventSink` teardown.
             unsafe {
                 ffi::crane_mock_host_set_delegate(self.0, None, ptr::null_mut());
+                ffi::crane_mock_host_set_capability_hook(self.0, None, ptr::null_mut(), None);
+                ffi::crane_mock_host_set_native_function_hook(self.0, None, ptr::null_mut(), None);
+                ffi::crane_mock_host_stop_devtools(self.0);
                 ffi::crane_mock_host_destroy(self.0);
             }
             self.0 = ptr::null_mut();
@@ -237,6 +341,72 @@ unsafe extern "C" fn destroy_probe_ctx(ctx: *mut c_void) {
     if !ctx.is_null() {
         // SAFETY: `ctx` was allocated via `Box::into_raw(Box::new(ProbeCtx { ... }))`.
         unsafe { drop(Box::from_raw(ctx.cast::<ProbeCtx>())) };
+    }
+}
+
+unsafe extern "C" fn zig_capability_trampoline(
+    ctx: *mut c_void,
+    capability_id: CraneBytes,
+    method: CraneBytes,
+    payload_json: CraneBytes,
+) -> CraneOwnedBytes {
+    if ctx.is_null() {
+        return CraneOwnedBytes::empty();
+    }
+    // SAFETY: `ctx` points to a live `CapabilityHookCtx` freed by `destroy_capability_ctx`.
+    let hook_ctx = unsafe { &*(ctx.cast::<CapabilityHookCtx>()) };
+    let cap_id = String::from_utf8_lossy(unsafe { capability_id.as_slice() });
+    let meth = String::from_utf8_lossy(unsafe { method.as_slice() });
+    let payload = String::from_utf8_lossy(unsafe { payload_json.as_slice() });
+    let json = match (hook_ctx.hook)(&cap_id, &meth, &payload) {
+        Ok(res) => res,
+        Err(err) => {
+            let mut out = String::from("{\"error\":");
+            crate::json::write_json_string(&mut out, &err);
+            out.push('}');
+            out
+        }
+    };
+    ffi::alloc_crane_bytes(json.as_bytes())
+}
+
+unsafe extern "C" fn destroy_capability_ctx(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` was allocated via `Box::into_raw(Box::new(CapabilityHookCtx { ... }))`.
+        unsafe { drop(Box::from_raw(ctx.cast::<CapabilityHookCtx>())) };
+    }
+}
+
+unsafe extern "C" fn zig_native_function_trampoline(
+    ctx: *mut c_void,
+    tab_id: u64,
+    node_id: u64,
+    fn_name: CraneBytes,
+    arg_json: CraneBytes,
+) -> CraneOwnedBytes {
+    if ctx.is_null() {
+        return CraneOwnedBytes::empty();
+    }
+    // SAFETY: `ctx` points to a live `NativeFunctionHookCtx` freed by `destroy_native_fn_ctx`.
+    let hook_ctx = unsafe { &*(ctx.cast::<NativeFunctionHookCtx>()) };
+    let name = String::from_utf8_lossy(unsafe { fn_name.as_slice() });
+    let arg = String::from_utf8_lossy(unsafe { arg_json.as_slice() });
+    let json = match (hook_ctx.hook)(FyreTabId(tab_id), FyreNodeId(node_id), &name, &arg) {
+        Ok(res) => res,
+        Err(err) => {
+            let mut out = String::from("{\"error\":");
+            crate::json::write_json_string(&mut out, &err);
+            out.push('}');
+            out
+        }
+    };
+    ffi::alloc_crane_bytes(json.as_bytes())
+}
+
+unsafe extern "C" fn destroy_native_fn_ctx(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` was allocated via `Box::into_raw(Box::new(NativeFunctionHookCtx { ... }))`.
+        unsafe { drop(Box::from_raw(ctx.cast::<NativeFunctionHookCtx>())) };
     }
 }
 
@@ -522,7 +692,6 @@ impl LocalVmlMockHost {
         let id = self.next_dialog_id;
         self.next_dialog_id = self.next_dialog_id.saturating_add(1);
         let req = FyreDialogRequest { id, tab_id, kind: kind.clone() };
-        self.pending_dialogs.insert(id, req.clone());
         let (wire_kind, message, default_text) = match kind {
             FyreDialogKind::Alert(m) => (0u8, m, String::new()),
             FyreDialogKind::Confirm(m) => (1u8, m, String::new()),
@@ -533,9 +702,110 @@ impl LocalVmlMockHost {
         let bytes = w.into_bytes();
         // SAFETY: `self.handle.0` and wire bytes are valid for the call.
         unsafe { ffi::crane_mock_host_emit_dialog(self.handle.0, CraneBytes::from_slice(&bytes)) };
-        let _ = self.event_sink.drain();
-        self.broadcast_event(FyreHostEvent::DialogRequested(req.clone()));
+        self.drain_and_dispatch_zig_events(None);
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.pending_dialogs.entry(id) {
+            entry.insert(req.clone());
+            self.broadcast_event(FyreHostEvent::DialogRequested(req.clone()));
+        }
         req
+    }
+
+    /// Emits a console message through `crane_mock_host_emit_console` -> `CRANE_EVENT_CONSOLE` (`FYRE-CONSOLE-001`).
+    pub fn emit_console(&mut self, level: FyreConsoleLevel, message: &str) {
+        // SAFETY: `self.handle.0` and slice are valid.
+        unsafe {
+            ffi::crane_mock_host_emit_console(
+                self.handle.0,
+                level as u8,
+                CraneBytes::from_str(message),
+            );
+        }
+        self.drain_and_dispatch_zig_events(None);
+    }
+
+    /// Simulates a connection state transition via `crane_mock_host_simulate_connection_state`.
+    pub fn simulate_connection_state(&mut self, tab_id: FyreTabId, state: FyreConnectionState) {
+        let mut w = WireWriter::new();
+        w.write_connection_state(tab_id.0, &state);
+        let bytes = w.into_bytes();
+        // SAFETY: `self.handle.0` and wire bytes are valid.
+        unsafe {
+            ffi::crane_mock_host_simulate_connection_state(
+                self.handle.0,
+                tab_id.0,
+                CraneBytes::from_slice(&bytes),
+            );
+        }
+        self.drain_and_dispatch_zig_events(None);
+    }
+
+    /// Queries the active [`FyreDialectManifest`] registered on `crane-mock` (`CRANE_QUERY_DIALECT_MANIFEST`).
+    #[must_use]
+    pub fn query_dialect_manifest(&self) -> Option<FyreDialectManifest> {
+        let mut out = CraneOwnedBytes::empty();
+        // SAFETY: `self.handle.0` and out-pointer are valid.
+        let status = unsafe {
+            ffi::crane_mock_host_query(self.handle.0, CRANE_QUERY_DIALECT_MANIFEST, 0, &mut out)
+        };
+        let guard = OwnedBytes::from_raw(out);
+        (status == CRANE_MOCK_OK && !guard.as_slice().is_empty())
+            .then(|| WireReader::new(guard.as_slice()).read_dialect_manifest().ok())
+            .flatten()
+    }
+
+    /// Formats a [`FyreDialectManifest`] to canonical JSON via `crane_wire_to_json(CRANE_WIRE_KIND_DIALECT_MANIFEST)`.
+    #[must_use]
+    pub fn dialect_manifest_to_json(manifest: &FyreDialectManifest) -> Option<String> {
+        let mut w = WireWriter::new();
+        w.write_dialect_manifest(manifest);
+        let bytes = w.into_bytes();
+        ffi::wire_to_json(CRANE_WIRE_KIND_DIALECT_MANIFEST, &bytes).ok()
+    }
+
+    /// Queries active DevTools endpoint info from `crane-mock` (`CRANE_QUERY_DEVTOOLS_INFO`).
+    #[must_use]
+    pub fn query_devtools_info(&self) -> Option<FyreDevToolsInfo> {
+        let mut out = CraneOwnedBytes::empty();
+        // SAFETY: `self.handle.0` and out-pointer are valid.
+        let status = unsafe {
+            ffi::crane_mock_host_query(self.handle.0, CRANE_QUERY_DEVTOOLS_INFO, 0, &mut out)
+        };
+        let guard = OwnedBytes::from_raw(out);
+        (status == CRANE_MOCK_OK && !guard.as_slice().is_empty())
+            .then(|| WireReader::new(guard.as_slice()).read_devtools_info().ok())
+            .flatten()
+    }
+
+    /// Queries all registered capability IDs from `crane-mock` (`CRANE_QUERY_CAPABILITY_IDS`).
+    #[must_use]
+    pub fn query_capability_ids(&self) -> Vec<String> {
+        let mut out = CraneOwnedBytes::empty();
+        // SAFETY: `self.handle.0` and out-pointer are valid.
+        let status = unsafe {
+            ffi::crane_mock_host_query(self.handle.0, CRANE_QUERY_CAPABILITY_IDS, 0, &mut out)
+        };
+        let guard = OwnedBytes::from_raw(out);
+        if status == CRANE_MOCK_OK && !guard.as_slice().is_empty() {
+            WireReader::new(guard.as_slice()).read_str_list().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Emits `ops` with an explicit commit sequence number (for sequence-gap/wrap testing).
+    pub fn emit_ops_with_sequence(
+        &mut self,
+        tab_id: FyreTabId,
+        ops: Vec<RenderOp>,
+        explicit_sequence: u64,
+    ) -> Option<RenderCommit> {
+        let mut commit = self.emit_ops(tab_id, ops)?;
+        commit.revision = explicit_sequence;
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.revision = explicit_sequence;
+            tab.last_commit = Some(commit.clone());
+        }
+        Some(commit)
     }
 
     #[must_use]
@@ -667,6 +937,44 @@ impl LocalVmlMockHost {
                         continue;
                     }
                     wire_ops.push(WireRenderOp::SetText { node_id: node_id.0, text: text.clone() });
+                }
+                RenderOp::SetControlState { node_id, state } => {
+                    if let Some(staged) = self.tabs.get_mut(&tab_id).and_then(|t| t.staged_nodes.get_mut(node_id)) {
+                        staged.control_state = Some(state.clone());
+                        continue;
+                    }
+                    wire_ops.push(WireRenderOp::SetControlState {
+                        node_id: node_id.0,
+                        state: WireControlState::from_fyre(Some(state)),
+                    });
+                }
+                RenderOp::SetFocus { node_id } => {
+                    wire_ops.push(WireRenderOp::SetFocus(node_id.map(|id| id.0)));
+                }
+                RenderOp::SetInteractionStates { node_id, states } => {
+                    if let Some(staged) = self.tabs.get_mut(&tab_id).and_then(|t| t.staged_nodes.get_mut(node_id)) {
+                        staged.interaction_states = *states;
+                        continue;
+                    }
+                    wire_ops.push(WireRenderOp::SetInteractionStates {
+                        node_id: node_id.0,
+                        states: fyre_states_to_zig_bits(*states),
+                    });
+                }
+                RenderOp::ScrollTo { node_id, x, y, animated } => {
+                    wire_ops.push(WireRenderOp::ScrollTo {
+                        node_id: node_id.0,
+                        x: *x,
+                        y: *y,
+                        animated: *animated,
+                    });
+                }
+                RenderOp::ScrollIntoView { node_id, anchor, animated } => {
+                    wire_ops.push(WireRenderOp::ScrollIntoView {
+                        node_id: node_id.0,
+                        anchor: *anchor as u8,
+                        animated: *animated,
+                    });
                 }
                 RenderOp::SetInternedStyles { .. } => {}
                 RenderOp::ClearStyles { node_id } => {
@@ -905,7 +1213,14 @@ impl LocalVmlMockHost {
         let mut commit_order: Vec<FyreTabId> = Vec::new();
         let mut nav_events: Vec<WireNavigationEvent> = Vec::new();
         let mut nav_failures: Vec<WireNavigationFailure> = Vec::new();
+        let mut dialog_requests: Vec<FyreDialogRequest> = Vec::new();
+        let mut console_events: Vec<FyreConsoleMessage> = Vec::new();
+        let mut conn_changes: Vec<(FyreTabId, FyreConnectionState)> = Vec::new();
         let mut had_reset: HashSet<FyreTabId> = HashSet::new();
+
+        if let Some(url) = navigated_url {
+            self.lifecycle_store.set_origin_from_url(url);
+        }
 
         for ev in raw_events {
             let tab_id = FyreTabId(ev.tab_id);
@@ -965,10 +1280,34 @@ impl LocalVmlMockHost {
                         nav_failures.push(fail);
                     }
                 }
-                CRANE_EVENT_DIALOG_REQUEST
-                | CRANE_EVENT_CONSOLE
-                | CRANE_EVENT_CONNECTION_STATE
-                | CRANE_EVENT_FONT_FACE => {}
+                CRANE_EVENT_DIALOG_REQUEST => {
+                    if let Ok(wire_req) = WireReader::new(&ev.payload).read_dialog_request() {
+                        let kind = match wire_req.kind {
+                            1 => FyreDialogKind::Confirm(wire_req.message),
+                            2 => FyreDialogKind::Prompt {
+                                message: wire_req.message,
+                                default_text: wire_req.default_text,
+                            },
+                            _ => FyreDialogKind::Alert(wire_req.message),
+                        };
+                        dialog_requests.push(FyreDialogRequest {
+                            id: wire_req.id,
+                            tab_id: FyreTabId(wire_req.tab_id),
+                            kind,
+                        });
+                    }
+                }
+                CRANE_EVENT_CONSOLE => {
+                    if let Ok(msg) = WireReader::new(&ev.payload).read_console_event() {
+                        console_events.push(msg);
+                    }
+                }
+                CRANE_EVENT_CONNECTION_STATE => {
+                    if let Ok(state) = WireReader::new(&ev.payload).read_connection_state() {
+                        conn_changes.push((tab_id, state));
+                    }
+                }
+                CRANE_EVENT_FONT_FACE => {}
                 _ => {}
             }
         }
@@ -1030,7 +1369,28 @@ impl LocalVmlMockHost {
                 entry_index,
                 can_go_back,
                 can_go_forward,
+                presentation_hint: nav.presentation_hint,
+                navigation_kind: nav.kind,
             }));
+        }
+
+        for req in dialog_requests {
+            self.next_dialog_id = self.next_dialog_id.max(req.id.saturating_add(1));
+            self.pending_dialogs.insert(req.id, req.clone());
+            self.broadcast_event(FyreHostEvent::DialogRequested(req));
+        }
+
+        for msg in console_events {
+            let diag = msg.to_diagnostic();
+            self.broadcast_event(FyreHostEvent::Console(msg));
+            self.broadcast_event(FyreHostEvent::Diagnostic { tab_id: None, diagnostic: diag });
+        }
+
+        for (tab_id, state) in conn_changes {
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                tab.connection_state = state.clone();
+            }
+            self.broadcast_event(FyreHostEvent::ConnectionChanged { tab_id, state });
         }
 
         for fail in nav_failures {
@@ -1230,6 +1590,34 @@ impl FyreHost for LocalVmlMockHost {
         true
     }
 
+    fn go_history(&mut self, tab_id: FyreTabId, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let target = self.tabs.get(&tab_id).and_then(|t| {
+            let cur = isize::try_from(t.history_index?).ok()?;
+            let next = usize::try_from(cur.checked_add(delta)?).ok()?;
+            t.history.get(next).cloned()
+        });
+        let Some(url) = target else {
+            return false;
+        };
+        self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Started { tab_id, url: url.clone() }));
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_go_history(self.handle.0, tab_id.0, delta as i64) };
+        self.drain_and_dispatch_zig_events(Some(&url));
+        true
+    }
+
+    fn request_resync(&mut self, tab_id: FyreTabId) {
+        if !self.tabs.contains_key(&tab_id) {
+            return;
+        }
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_request_resync(self.handle.0, tab_id.0) };
+        self.drain_and_dispatch_zig_events(None);
+    }
+
     fn reload(&mut self, tab_id: FyreTabId) {
         let Some(url) = self.current_url(tab_id).map(str::to_owned) else { return };
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
@@ -1301,9 +1689,60 @@ impl FyreHost for LocalVmlMockHost {
                 is_down: true,
                 modifiers: 0,
             }),
+            FyreInputEvent::Hover { node_id, is_hovering } => {
+                Some(WireInputEvent::Hover { node_id: node_id.0, is_hovering: *is_hovering })
+            }
+            FyreInputEvent::Ime { node_id, phase, text } => Some(WireInputEvent::Ime {
+                node_id: node_id.0,
+                phase: *phase as u8,
+                text: text.clone(),
+            }),
+            FyreInputEvent::AttributeMutation {
+                node_id,
+                name,
+                value,
+                event_name,
+                detail_json,
+            } => {
+                if let Some(json) = detail_json
+                    && let Err(diag) = validate_custom_event_json(*node_id, event_name, json)
+                {
+                    self.broadcast_event(FyreHostEvent::Diagnostic {
+                        tab_id: Some(tab_id),
+                        diagnostic: diag,
+                    });
+                    return;
+                }
+                Some(WireInputEvent::AttributeMutation {
+                    node_id: node_id.0,
+                    name: name.clone(),
+                    value: value.clone(),
+                    event_name: event_name.clone(),
+                    detail_json: detail_json.clone(),
+                })
+            }
             FyreInputEvent::Scroll { .. } => None,
-            FyreInputEvent::CustomEvent { node_id, name, .. } => {
-                Some(WireInputEvent::CustomEvent { node_id: node_id.0, name: name.clone(), detail_json: None })
+            FyreInputEvent::CustomEvent { node_id, name, payload } => {
+                let detail = (!payload.is_empty()).then(|| map_to_json(payload));
+                Some(WireInputEvent::CustomEvent {
+                    node_id: node_id.0,
+                    name: name.clone(),
+                    detail_json: detail,
+                })
+            }
+            FyreInputEvent::CustomEventJson { node_id, name, detail_json } => {
+                if let Err(diag) = validate_custom_event_json(*node_id, name, detail_json) {
+                    self.broadcast_event(FyreHostEvent::Diagnostic {
+                        tab_id: Some(tab_id),
+                        diagnostic: diag,
+                    });
+                    return;
+                }
+                Some(WireInputEvent::CustomEvent {
+                    node_id: node_id.0,
+                    name: name.clone(),
+                    detail_json: Some(detail_json.clone()),
+                })
             }
         };
         if let Some(wev) = wire_event {
@@ -1349,11 +1788,324 @@ impl FyreHost for LocalVmlMockHost {
     fn sync_client_profile(&mut self, profile: FyreClientProfile) {
         self.profile = profile.clone();
         self.push_profile_to_zig(&profile);
+        let prefs = FyreUserPreferences {
+            color_scheme: profile.color_scheme,
+            reduced_motion: profile.reduced_motion,
+            high_contrast: false,
+        };
+        let mut pw = WireWriter::new();
+        pw.write_user_preferences(&prefs);
+        let pbytes = pw.into_bytes();
+        // SAFETY: `self.handle.0` and bytes are valid.
+        unsafe { ffi::crane_mock_host_set_preferences(self.handle.0, CraneBytes::from_slice(&pbytes)) };
+        let vp = FyreViewportMetrics {
+            width: f64::from(profile.cols),
+            height: f64::from(profile.rows),
+            scale_factor: 1.0,
+            refresh_rate_hz: 60.0,
+        };
+        for &tid in self.tabs.keys() {
+            // SAFETY: `self.handle.0` is valid.
+            unsafe { ffi::crane_mock_host_set_viewport(self.handle.0, tid.0, vp.to_ffi()) };
+        }
         self.drain_and_dispatch_zig_events(None);
     }
 
     fn client_profile(&self) -> &FyreClientProfile {
         &self.profile
+    }
+
+    fn set_preferences(&mut self, prefs: FyreUserPreferences) {
+        self.profile.color_scheme = prefs.color_scheme;
+        self.profile.reduced_motion = prefs.reduced_motion;
+        let mut w = WireWriter::new();
+        w.write_user_preferences(&prefs);
+        let bytes = w.into_bytes();
+        // SAFETY: `self.handle.0` and wire bytes are valid.
+        unsafe { ffi::crane_mock_host_set_preferences(self.handle.0, CraneBytes::from_slice(&bytes)) };
+        self.push_profile_to_zig(&self.profile);
+        self.drain_and_dispatch_zig_events(None);
+    }
+
+    fn notify_memory_pressure(&mut self, level: FyreMemoryPressureLevel) {
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_notify_memory_pressure(self.handle.0, level as u8) };
+    }
+
+    fn flush_storage(&mut self) {
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_flush_storage(self.handle.0) };
+        self.lifecycle_store.flush_to_disk();
+    }
+
+    fn set_network_reachability(&mut self, state: FyreReachabilityState) {
+        let mut w = WireWriter::new();
+        w.write_reachability(&state);
+        let bytes = w.into_bytes();
+        // SAFETY: `self.handle.0` and wire bytes are valid.
+        unsafe {
+            ffi::crane_mock_host_set_network_reachability(
+                self.handle.0,
+                CraneBytes::from_slice(&bytes),
+            );
+        }
+    }
+
+    fn set_viewport(&mut self, tab_id: FyreTabId, metrics: FyreViewportMetrics) {
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_set_viewport(self.handle.0, tab_id.0, metrics.to_ffi()) };
+        self.drain_and_dispatch_zig_events(None);
+    }
+
+    fn set_visibility(&mut self, tab_id: FyreTabId, visible: bool) {
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_set_visibility(self.handle.0, tab_id.0, visible) };
+    }
+
+    fn register_capability_id(&mut self, capability_id: &str) {
+        // SAFETY: `self.handle.0` and slice are valid.
+        unsafe {
+            ffi::crane_mock_host_register_capability_id(
+                self.handle.0,
+                CraneBytes::from_str(capability_id),
+            );
+        }
+    }
+
+    fn unregister_capability_id(&mut self, capability_id: &str) {
+        // SAFETY: `self.handle.0` and slice are valid.
+        unsafe {
+            ffi::crane_mock_host_unregister_capability_id(
+                self.handle.0,
+                CraneBytes::from_str(capability_id),
+            );
+        }
+    }
+
+    fn set_capability_hook(&mut self, hook: Option<CapabilityHookFn>) {
+        if let Some(h) = hook {
+            let ctx = Box::into_raw(Box::new(CapabilityHookCtx { hook: h }));
+            // SAFETY: `destroy_capability_ctx` frees `ctx` on replacement or host destroy.
+            unsafe {
+                ffi::crane_mock_host_set_capability_hook(
+                    self.handle.0,
+                    Some(zig_capability_trampoline),
+                    ctx.cast::<c_void>(),
+                    Some(destroy_capability_ctx),
+                );
+            }
+        } else {
+            // SAFETY: Clears hook cleanly.
+            unsafe {
+                ffi::crane_mock_host_set_capability_hook(self.handle.0, None, ptr::null_mut(), None);
+            }
+        }
+    }
+
+    fn invoke_capability(
+        &self,
+        capability_id: &str,
+        method: &str,
+        payload_json: &str,
+    ) -> Result<String, String> {
+        let mut out = CraneOwnedBytes::empty();
+        // SAFETY: `self.handle.0`, slices, and out-pointer are valid.
+        let status = unsafe {
+            ffi::crane_mock_host_invoke_capability(
+                self.handle.0,
+                CraneBytes::from_str(capability_id),
+                CraneBytes::from_str(method),
+                CraneBytes::from_str(payload_json),
+                &mut out,
+            )
+        };
+        let guard = OwnedBytes::from_raw(out);
+        if status == CRANE_MOCK_OK {
+            Ok(guard.to_string_lossy())
+        } else {
+            Err(format!("crane_mock_host_invoke_capability failed with status {status}"))
+        }
+    }
+
+    fn set_native_function_hook(&mut self, hook: Option<NativeFunctionHookFn>) {
+        if let Some(h) = hook {
+            let ctx = Box::into_raw(Box::new(NativeFunctionHookCtx { hook: h }));
+            // SAFETY: `destroy_native_fn_ctx` frees `ctx` on replacement or host destroy.
+            unsafe {
+                ffi::crane_mock_host_set_native_function_hook(
+                    self.handle.0,
+                    Some(zig_native_function_trampoline),
+                    ctx.cast::<c_void>(),
+                    Some(destroy_native_fn_ctx),
+                );
+            }
+        } else {
+            // SAFETY: Clears hook cleanly.
+            unsafe {
+                ffi::crane_mock_host_set_native_function_hook(
+                    self.handle.0,
+                    None,
+                    ptr::null_mut(),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn invoke_native_function(
+        &self,
+        tab_id: FyreTabId,
+        node_id: FyreNodeId,
+        fn_name: &str,
+        arg_json: &str,
+    ) -> Result<String, String> {
+        let mut out = CraneOwnedBytes::empty();
+        // SAFETY: `self.handle.0`, slices, and out-pointer are valid.
+        let status = unsafe {
+            ffi::crane_mock_host_invoke_native_function(
+                self.handle.0,
+                tab_id.0,
+                node_id.0,
+                CraneBytes::from_str(fn_name),
+                CraneBytes::from_str(arg_json),
+                &mut out,
+            )
+        };
+        let guard = OwnedBytes::from_raw(out);
+        if status == CRANE_MOCK_OK {
+            Ok(guard.to_string_lossy())
+        } else {
+            Err(format!("crane_mock_host_invoke_native_function failed with status {status}"))
+        }
+    }
+
+    fn register_dialect_manifest(&mut self, manifest: &FyreDialectManifest) -> bool {
+        let mut w = WireWriter::new();
+        w.write_dialect_manifest(manifest);
+        let bytes = w.into_bytes();
+        // SAFETY: `self.handle.0` and framed wire bytes are valid.
+        let status = unsafe {
+            ffi::crane_mock_host_register_dialect_manifest(
+                self.handle.0,
+                CraneBytes::from_slice(&bytes),
+            )
+        };
+        status == CRANE_MOCK_OK
+    }
+
+    fn start_devtools(&mut self, options: &FyreDevToolsOptions) -> Result<FyreDevToolsInfo, String> {
+        let mut w = WireWriter::new();
+        w.write_devtools_options(options);
+        let bytes = w.into_bytes();
+        let mut out = CraneOwnedBytes::empty();
+        // SAFETY: `self.handle.0`, wire bytes, and out-pointer are valid.
+        let status = unsafe {
+            ffi::crane_mock_host_start_devtools(
+                self.handle.0,
+                CraneBytes::from_slice(&bytes),
+                &mut out,
+            )
+        };
+        let guard = OwnedBytes::from_raw(out);
+        if status != CRANE_MOCK_OK {
+            return Err(format!("crane_mock_host_start_devtools failed with status {status}"));
+        }
+        WireReader::new(guard.as_slice())
+            .read_devtools_info()
+            .map_err(|e| format!("failed to decode DevToolsInfo wire payload: {e:?}"))
+    }
+
+    fn stop_devtools(&mut self) {
+        // SAFETY: `self.handle.0` is valid.
+        unsafe { ffi::crane_mock_host_stop_devtools(self.handle.0) };
+    }
+
+    fn load_vml_with_hint(
+        &mut self,
+        tab_id: FyreTabId,
+        url: &str,
+        vml: &str,
+        hint: FyrePresentationHint,
+    ) -> bool {
+        if !self.tabs.contains_key(&tab_id) {
+            return false;
+        }
+        let preprocessed = preprocess_vml_for_zig(vml);
+        self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Started {
+            tab_id,
+            url: url.to_owned(),
+        }));
+        // SAFETY: `self.handle.0` and slices are valid.
+        let status = unsafe {
+            ffi::crane_mock_host_load_vml_ex(
+                self.handle.0,
+                tab_id.0,
+                CraneBytes::from_str(url),
+                CraneBytes::from_str(&preprocessed),
+                hint as u8,
+                ptr::null_mut(),
+            )
+        };
+        self.drain_and_dispatch_zig_events(Some(url));
+        status == CRANE_MOCK_OK
+    }
+
+    fn same_document_replace(&mut self, tab_id: FyreTabId, url: &str, vml: &str) -> bool {
+        if !self.tabs.contains_key(&tab_id) {
+            return false;
+        }
+        let preprocessed = preprocess_vml_for_zig(vml);
+        // SAFETY: `self.handle.0` and slices are valid; hint 2 = Replace.
+        let status = unsafe {
+            ffi::crane_mock_host_load_vml_ex(
+                self.handle.0,
+                tab_id.0,
+                CraneBytes::from_str(url),
+                CraneBytes::from_str(&preprocessed),
+                FyrePresentationHint::Replace as u8,
+                ptr::null_mut(),
+            )
+        };
+        // Rewrite drained navigation events as SameDocumentReplace.
+        let raw_events = self.event_sink.drain();
+        let mut re_queued = VecDeque::new();
+        let mut replaced_nav: Option<WireNavigationEvent> = None;
+        for ev in raw_events {
+            if ev.kind == CRANE_EVENT_NAVIGATION
+                && let Ok(mut nav) = WireReader::new(&ev.payload).read_navigation_event()
+            {
+                nav.kind = FyreNavigationKind::SameDocumentReplace;
+                nav.presentation_hint = FyrePresentationHint::Replace;
+                replaced_nav = Some(nav);
+            } else {
+                re_queued.push_back(ev);
+            }
+        }
+        if let Ok(mut q) = self.event_sink.events.lock() {
+            q.extend(re_queued);
+        }
+        self.drain_and_dispatch_zig_events(Some(url));
+        if let Some(nav) = replaced_nav {
+            self.refresh_tab_history(tab_id);
+            let (entry_index, can_go_back, can_go_forward) =
+                if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                    tab.connection_state = FyreConnectionState::Connected;
+                    (tab.history_index.unwrap_or(0), tab.can_go_back(), tab.can_go_forward())
+                } else {
+                    (usize::try_from(nav.entry_index).unwrap_or(0), false, false)
+                };
+            self.broadcast_event(FyreHostEvent::Navigation(FyreNavigationEvent::Committed {
+                tab_id,
+                url: nav.url,
+                title: nav.title,
+                entry_index,
+                can_go_back,
+                can_go_forward,
+                presentation_hint: FyrePresentationHint::Replace,
+                navigation_kind: FyreNavigationKind::SameDocumentReplace,
+            }));
+        }
+        status == CRANE_MOCK_OK
     }
 
     fn node_snapshot(&self, tab_id: FyreTabId) -> Option<FyreSubtreeNode> {
@@ -1378,6 +2130,10 @@ impl FyreHost for LocalVmlMockHost {
 
     fn lifecycle_templates(&self) -> &FyreLifecycleTemplateStore {
         &self.lifecycle_store
+    }
+
+    fn lifecycle_templates_mut(&mut self) -> Option<&mut FyreLifecycleTemplateStore> {
+        Some(&mut self.lifecycle_store)
     }
 
     fn subscribe_commits(&mut self) -> Receiver<RenderCommit> {
@@ -1712,6 +2468,9 @@ fn merge_wire_commit_ops(
             }
             WireRenderOp::SetControlState { node_id, state } if include_dom_ops => {
                 let nid = FyreNodeId(*node_id);
+                if let Some(fyre_state) = state.to_fyre() {
+                    out_ops.push(RenderOp::SetControlState { node_id: nid, state: fyre_state });
+                }
                 let attr = match state {
                     WireControlState::Text { value, .. } => Some(("value", value.clone())),
                     WireControlState::Checked(c) => Some(("checked", if *c { "true" } else { "false" }.to_owned())),
@@ -1722,6 +2481,30 @@ fn merge_wire_commit_ops(
                 if let Some((name, value)) = attr {
                     out_ops.push(RenderOp::SetAttribute { node_id: nid, name: name.to_owned(), value });
                 }
+            }
+            WireRenderOp::SetFocus(target) if include_dom_ops => {
+                out_ops.push(RenderOp::SetFocus { node_id: target.map(FyreNodeId) });
+            }
+            WireRenderOp::SetInteractionStates { node_id, states } if include_dom_ops => {
+                out_ops.push(RenderOp::SetInteractionStates {
+                    node_id: FyreNodeId(*node_id),
+                    states: zig_bits_to_fyre_states(*states),
+                });
+            }
+            WireRenderOp::ScrollTo { node_id, x, y, animated } if include_dom_ops => {
+                out_ops.push(RenderOp::ScrollTo {
+                    node_id: FyreNodeId(*node_id),
+                    x: *x,
+                    y: *y,
+                    animated: *animated,
+                });
+            }
+            WireRenderOp::ScrollIntoView { node_id, anchor, animated } if include_dom_ops => {
+                out_ops.push(RenderOp::ScrollIntoView {
+                    node_id: FyreNodeId(*node_id),
+                    anchor: FyreScrollAnchor::from_u8(*anchor).unwrap_or(FyreScrollAnchor::Nearest),
+                    animated: *animated,
+                });
             }
             WireRenderOp::SetAttribute { node_id, name, value } if include_dom_ops => {
                 out_ops.push(RenderOp::SetAttribute { node_id: FyreNodeId(*node_id), name: name.clone(), value: value.clone() });

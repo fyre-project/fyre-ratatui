@@ -1,4 +1,4 @@
-//! Raw C ABI bindings and safe RAII wrappers for the shared Zig `crane-mock` static library.
+//! Raw C ABI bindings and safe RAII wrappers for the shared Zig `crane-mock` (`v0.2.0`) static library.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
@@ -6,6 +6,18 @@ use std::slice;
 
 pub const CRANE_MOCK_OK: c_int = 0;
 pub const CRANE_HOST_MODE_LOCAL_VML: u32 = 0;
+
+#[allow(dead_code)]
+pub const CRANE_WIRE_KIND_SUBTREE_NODE: u32 = 1;
+#[allow(dead_code)]
+pub const CRANE_WIRE_KIND_RENDER_COMMIT: u32 = 2;
+#[allow(dead_code)]
+pub const CRANE_WIRE_KIND_INPUT_EVENT: u32 = 3;
+#[allow(dead_code)]
+pub const CRANE_WIRE_KIND_NAVIGATION_EVENT: u32 = 4;
+#[allow(dead_code)]
+pub const CRANE_WIRE_KIND_CLIENT_PROFILE: u32 = 5;
+pub const CRANE_WIRE_KIND_DIALECT_MANIFEST: u32 = 6;
 
 pub const CRANE_EVENT_RENDER_COMMIT: u32 = 1;
 pub const CRANE_EVENT_NAVIGATION: u32 = 2;
@@ -15,13 +27,74 @@ pub const CRANE_EVENT_NAVIGATION_FAILURE: u32 = 5;
 pub const CRANE_EVENT_CONNECTION_STATE: u32 = 6;
 pub const CRANE_EVENT_FONT_FACE: u32 = 7;
 
+#[allow(dead_code)]
+pub const CRANE_QUERY_SUMMARY: u32 = 1;
+#[allow(dead_code)]
+pub const CRANE_QUERY_OPEN_TABS: u32 = 2;
 pub const CRANE_QUERY_TAB_TREE: u32 = 3;
 pub const CRANE_QUERY_TAB_HISTORY: u32 = 4;
+#[allow(dead_code)]
+pub const CRANE_QUERY_LAST_ACCEPT_HEADER: u32 = 5;
+#[allow(dead_code)]
+pub const CRANE_QUERY_RECORDED_INPUTS: u32 = 6;
+#[allow(dead_code)]
+pub const CRANE_QUERY_RECORDED_NAVS: u32 = 7;
+#[allow(dead_code)]
+pub const CRANE_QUERY_RECORDED_DIALOGS: u32 = 8;
+#[allow(dead_code)]
+pub const CRANE_QUERY_RECORDED_PROFILES: u32 = 9;
+#[allow(dead_code)]
+pub const CRANE_QUERY_RECORDED_REACHABILITY: u32 = 10;
+#[allow(dead_code)]
+pub const CRANE_QUERY_RECORDED_PREFS: u32 = 11;
+#[allow(dead_code)]
+pub const CRANE_QUERY_RECORDED_MEMORY: u32 = 12;
+pub const CRANE_QUERY_CAPABILITY_IDS: u32 = 13;
+pub const CRANE_QUERY_DIALECT_MANIFEST: u32 = 14;
+pub const CRANE_QUERY_DEVTOOLS_INFO: u32 = 15;
 
 /// Opaque handle to a stateful `crane_mock_host_t`.
 #[repr(C)]
 pub struct CraneMockHost {
     _private: [u8; 0],
+}
+
+/// Opaque handle to a thread-safe `crane_geometry_t`.
+#[repr(C)]
+pub struct CraneGeometry {
+    _private: [u8; 0],
+}
+
+/// C-ABI rect matching `crane_rect_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CraneRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// C-ABI scroll metrics matching `crane_scroll_metrics_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CraneScrollMetrics {
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub content_width: f64,
+    pub content_height: f64,
+    pub viewport_width: f64,
+    pub viewport_height: f64,
+}
+
+/// C-ABI viewport metrics matching `crane_viewport_metrics_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CraneViewportMetrics {
+    pub width: f64,
+    pub height: f64,
+    pub scale_factor: f64,
+    pub refresh_rate_hz: f64,
 }
 
 /// Borrowed byte slice matching `crane_bytes_t`.
@@ -148,6 +221,19 @@ pub type CraneDynamicRouteFn = unsafe extern "C" fn(
     parsed_profile_wire: CraneBytes,
 ) -> CraneOwnedBytes;
 pub type CraneDestroyCtxFn = unsafe extern "C" fn(ctx: *mut c_void);
+pub type CraneCapabilityInvokeFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    capability_id: CraneBytes,
+    method: CraneBytes,
+    payload_json: CraneBytes,
+) -> CraneOwnedBytes;
+pub type CraneNativeFunctionFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    tab_id: u64,
+    node_id: u64,
+    function_name: CraneBytes,
+    argument_json: CraneBytes,
+) -> CraneOwnedBytes;
 
 #[repr(C)]
 pub struct CraneMockHostOptions {
@@ -207,7 +293,60 @@ unsafe extern "C" {
         profile_wire: CraneBytes,
         out_header: *mut CraneOwnedBytes,
     ) -> c_int;
+    pub fn crane_wire_to_json(
+        kind: u32,
+        wire: CraneBytes,
+        out_json: *mut CraneOwnedBytes,
+    ) -> c_int;
 
+    // ---- All 14 Thread-Safe GeometrySnapshot C ABI functions ----
+    pub fn crane_geometry_create() -> *mut CraneGeometry;
+    pub fn crane_geometry_destroy(g: *mut CraneGeometry);
+    pub fn crane_geometry_reset(g: *mut CraneGeometry);
+    pub fn crane_geometry_update_node(
+        g: *mut CraneGeometry,
+        node_id: u64,
+        frame: CraneRect,
+        is_rendered: bool,
+        z_order: i64,
+        has_scroll: bool,
+        scroll: CraneScrollMetrics,
+        has_rendered_text: bool,
+        rendered_text: CraneBytes,
+    );
+    pub fn crane_geometry_update_scroll(
+        g: *mut CraneGeometry,
+        node_id: u64,
+        metrics: CraneScrollMetrics,
+    );
+    pub fn crane_geometry_remove_node(g: *mut CraneGeometry, node_id: u64);
+    pub fn crane_geometry_update_viewport(g: *mut CraneGeometry, viewport: CraneViewportMetrics);
+    pub fn crane_geometry_get_viewport(g: *mut CraneGeometry) -> CraneViewportMetrics;
+    pub fn crane_geometry_hit_test(
+        g: *mut CraneGeometry,
+        x: f64,
+        y: f64,
+        out_node_id: *mut u64,
+    ) -> bool;
+    pub fn crane_geometry_get_layout_box(
+        g: *mut CraneGeometry,
+        node_id: u64,
+        out_rect: *mut CraneRect,
+    ) -> bool;
+    pub fn crane_geometry_is_rendered(g: *mut CraneGeometry, node_id: u64) -> bool;
+    pub fn crane_geometry_get_scroll(
+        g: *mut CraneGeometry,
+        node_id: u64,
+        out_scroll: *mut CraneScrollMetrics,
+    ) -> bool;
+    pub fn crane_geometry_get_rendered_text(
+        g: *mut CraneGeometry,
+        node_id: u64,
+        out_text: *mut CraneOwnedBytes,
+    ) -> bool;
+    pub fn crane_geometry_tracked_count(g: *mut CraneGeometry) -> usize;
+
+    // ---- Stateful Mock Host Engine ----
     pub fn crane_mock_host_create(options: *const CraneMockHostOptions) -> *mut CraneMockHost;
     pub fn crane_mock_host_destroy(host: *mut CraneMockHost);
     pub fn crane_mock_host_set_delegate(
@@ -216,6 +355,8 @@ unsafe extern "C" {
         event_ctx: *mut c_void,
     );
     pub fn crane_mock_host_start(host: *mut CraneMockHost) -> c_int;
+    #[allow(dead_code)]
+    pub fn crane_mock_host_shutdown(host: *mut CraneMockHost);
     pub fn crane_mock_host_register_route(
         host: *mut CraneMockHost,
         path_or_url: CraneBytes,
@@ -238,6 +379,35 @@ unsafe extern "C" {
         offline_cached: bool,
     ) -> c_int;
     pub fn crane_mock_host_unregister_stylesheet(host: *mut CraneMockHost, path_or_url: CraneBytes);
+
+    pub fn crane_mock_host_set_capability_hook(
+        host: *mut CraneMockHost,
+        hook: Option<CraneCapabilityInvokeFn>,
+        ctx: *mut c_void,
+        destroy_ctx: Option<CraneDestroyCtxFn>,
+    );
+    pub fn crane_mock_host_invoke_capability(
+        host: *mut CraneMockHost,
+        capability_id: CraneBytes,
+        method: CraneBytes,
+        payload_json: CraneBytes,
+        out_result_json: *mut CraneOwnedBytes,
+    ) -> c_int;
+    pub fn crane_mock_host_set_native_function_hook(
+        host: *mut CraneMockHost,
+        hook: Option<CraneNativeFunctionFn>,
+        ctx: *mut c_void,
+        destroy_ctx: Option<CraneDestroyCtxFn>,
+    );
+    pub fn crane_mock_host_invoke_native_function(
+        host: *mut CraneMockHost,
+        tab_id: u64,
+        node_id: u64,
+        function_name: CraneBytes,
+        argument_json: CraneBytes,
+        out_result_json: *mut CraneOwnedBytes,
+    ) -> c_int;
+
     pub fn crane_mock_host_create_tab(
         host: *mut CraneMockHost,
         initial_url: CraneBytes,
@@ -247,6 +417,7 @@ unsafe extern "C" {
     pub fn crane_mock_host_navigate(host: *mut CraneMockHost, tab_id: u64, url: CraneBytes);
     pub fn crane_mock_host_reload(host: *mut CraneMockHost, tab_id: u64);
     pub fn crane_mock_host_go_history(host: *mut CraneMockHost, tab_id: u64, delta: i64);
+    pub fn crane_mock_host_request_resync(host: *mut CraneMockHost, tab_id: u64);
     pub fn crane_mock_host_dispatch_input(
         host: *mut CraneMockHost,
         tab_id: u64,
@@ -285,6 +456,16 @@ unsafe extern "C" {
         failure_wire: CraneBytes,
     );
     pub fn crane_mock_host_emit_dialog(host: *mut CraneMockHost, dialog_wire: CraneBytes);
+    pub fn crane_mock_host_emit_console(
+        host: *mut CraneMockHost,
+        level: u8,
+        message: CraneBytes,
+    );
+    pub fn crane_mock_host_simulate_connection_state(
+        host: *mut CraneMockHost,
+        tab_id: u64,
+        state_wire: CraneBytes,
+    );
     pub fn crane_mock_host_set_client_profile(host: *mut CraneMockHost, profile_wire: CraneBytes);
     pub fn crane_mock_host_set_dialect_capabilities(
         host: *mut CraneMockHost,
@@ -293,8 +474,39 @@ unsafe extern "C" {
         probe_ctx: *mut c_void,
         destroy_ctx: Option<CraneDestroyCtxFn>,
     );
+    pub fn crane_mock_host_register_dialect_manifest(
+        host: *mut CraneMockHost,
+        manifest_wire: CraneBytes,
+    ) -> c_int;
+    pub fn crane_mock_host_start_devtools(
+        host: *mut CraneMockHost,
+        options_wire: CraneBytes,
+        out_info_wire: *mut CraneOwnedBytes,
+    ) -> c_int;
+    pub fn crane_mock_host_stop_devtools(host: *mut CraneMockHost);
     pub fn crane_mock_host_set_simulated_offline(host: *mut CraneMockHost, offline: bool);
     pub fn crane_mock_host_is_simulated_offline(host: *mut CraneMockHost) -> bool;
+    pub fn crane_mock_host_set_network_reachability(
+        host: *mut CraneMockHost,
+        reachability_wire: CraneBytes,
+    );
+    pub fn crane_mock_host_set_visibility(host: *mut CraneMockHost, tab_id: u64, visible: bool);
+    pub fn crane_mock_host_set_viewport(
+        host: *mut CraneMockHost,
+        tab_id: u64,
+        metrics: CraneViewportMetrics,
+    );
+    pub fn crane_mock_host_set_preferences(host: *mut CraneMockHost, prefs_wire: CraneBytes);
+    pub fn crane_mock_host_notify_memory_pressure(host: *mut CraneMockHost, level: u8);
+    pub fn crane_mock_host_flush_storage(host: *mut CraneMockHost);
+    pub fn crane_mock_host_register_capability_id(
+        host: *mut CraneMockHost,
+        capability_id: CraneBytes,
+    );
+    pub fn crane_mock_host_unregister_capability_id(
+        host: *mut CraneMockHost,
+        capability_id: CraneBytes,
+    );
     pub fn crane_mock_host_query(
         host: *mut CraneMockHost,
         query_kind: u32,
@@ -317,6 +529,14 @@ pub fn mock_version() -> &'static str {
         let ptr = crane_mock_version();
         if ptr.is_null() { "" } else { CStr::from_ptr(ptr).to_str().unwrap_or("") }
     }
+}
+
+pub fn wire_to_json(kind: u32, wire: &[u8]) -> Result<String, c_int> {
+    let mut out = CraneOwnedBytes::empty();
+    // SAFETY: `wire` and `out` are valid for the call.
+    let status = unsafe { crane_wire_to_json(kind, CraneBytes::from_slice(wire), &mut out) };
+    let guard = OwnedBytes::from_raw(out);
+    if status == CRANE_MOCK_OK { Ok(guard.to_string_lossy()) } else { Err(status) }
 }
 
 pub fn vml_parse_ex(

@@ -1,4 +1,4 @@
-//! Full 14-screen interactive TUI showcase kit for Fyre Ratatui (`text/ratatui+vml`, `text/ratatui+vss`).
+//! Full 16-screen interactive TUI showcase kit for Fyre Ratatui (`text/ratatui+vml`, `text/ratatui+vss`).
 
 pub mod app;
 pub mod controller;

@@ -1,5 +1,6 @@
-//! Stateful showcase controller wiring all 14 routes, reactive host callbacks, keyboard/mouse
-//! routing, source inspector state, and the 200-op live RenderCommit benchmark.
+//! Stateful showcase controller wiring all 16 routes, reactive host callbacks, keyboard/mouse/paste
+//! routing, clickable source inspector state with OSC-52 copy, live hover tracking, and the
+//! 200-op live RenderCommit benchmark.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -8,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use fyre_bridge::{
     FyreClientProfile, FyreColorScheme, FyreControlState, FyreDialogKind, FyreDialogResponse,
     FyreHost, FyreInputEvent, FyreNodeId, FyreRouteResponse, FyreTabId, LocalVmlMockHost,
-    RenderOp, VSS_MEDIA_TYPE,
+    RenderOp, VSS_MEDIA_TYPE, write_json_string,
 };
 use fyre_ratatui::{FyreEngine, FyreTabSession, RenderContext, rect_contains};
 use ratatui::layout::Rect;
@@ -16,8 +17,9 @@ use ratatui::layout::Rect;
 use crate::fixtures::{
     ResiliencyFault, ShowcaseState, build_animations_vml, build_benchmark_vml, build_charts_vml,
     build_collections_vml, build_controls_vml, build_counter_vml, build_forms_vml,
-    build_layout_vml, build_lifecycle_cached_vml, build_lifecycle_vml, build_navigation_vml,
-    build_resiliency_vml, build_terminal_native_vml, build_typography_vml, build_vss_vml,
+    build_indicators_vml, build_layout_vml, build_lifecycle_cached_vml, build_lifecycle_vml,
+    build_media_vml, build_navigation_vml, build_resiliency_vml, build_terminal_native_vml,
+    build_typography_vml, build_vss_vml,
 };
 use crate::routes::{ShowcaseRoute, TargetPreset};
 use crate::vss_fixtures::{RATATUI_VSS, TOKENS_VSS};
@@ -66,7 +68,7 @@ pub enum ShellFocus {
     Content,
 }
 
-/// Complete controller for the 14-screen Fyre Ratatui interactive showcase.
+/// Complete controller for the 16-screen Fyre Ratatui interactive showcase.
 pub struct ShowcaseController {
     /// Underlying Fyre engine wrapping the local VML/VSS mock host.
     pub engine: FyreEngine<LocalVmlMockHost>,
@@ -82,12 +84,32 @@ pub struct ShowcaseController {
     pub inspector_tab: InspectorTab,
     /// Vertical scroll offset inside the Source Inspector.
     pub inspector_scroll: u16,
+    /// Remaining ticks to display `[Copied!]` feedback after an OSC-52 clipboard copy.
+    pub inspector_copied_ticks: u8,
+    /// Most recent OSC-52 escape sequence produced by the `[Copy]` button (for terminal stdout / tests).
+    pub last_clipboard_osc52: Option<String>,
     /// Active shell focus region (`Sidebar` vs `Content`).
     pub focus_area: ShellFocus,
     /// Latest frame's [`RenderContext`] for hit-testing and focus order.
     pub render_ctx: RenderContext,
     /// Latest frame's sidebar item hit rectangles (`(rect, route)`).
     pub sidebar_hits: Vec<(Rect, ShowcaseRoute)>,
+    /// Clickable header `[i]` Source Inspector toggle pill rect.
+    pub header_inspector_hit: Option<Rect>,
+    /// Clickable header Target Preset pill rect.
+    pub header_preset_hit: Option<Rect>,
+    /// Clickable compact `<` previous-route arrow rect.
+    pub compact_prev_hit: Option<Rect>,
+    /// Clickable compact `>` next-route arrow rect.
+    pub compact_next_hit: Option<Rect>,
+    /// Clickable bottom `"↓ N more lines"` scroll cue rect.
+    pub scroll_cue_hit: Option<Rect>,
+    /// Clickable Source Inspector tab pills (`[1] VML`, `[2] ratatui.vss`, `[3] tokens.vss`).
+    pub inspector_tab_hits: Vec<(Rect, InspectorTab)>,
+    /// Clickable Source Inspector OSC-52 `[Copy]` button rect.
+    pub inspector_copy_hit: Option<Rect>,
+    /// Clickable Source Inspector `[×]` close button rect.
+    pub inspector_close_hit: Option<Rect>,
     /// Latest frame's main content viewport rect (for wheel scrolling).
     pub content_area: Rect,
     /// Latest non-fatal diagnostics mirrored for the `/resiliency` diagnostics readout.
@@ -150,9 +172,19 @@ impl ShowcaseController {
             inspector_open: false,
             inspector_tab: InspectorTab::Vml,
             inspector_scroll: 0,
+            inspector_copied_ticks: 0,
+            last_clipboard_osc52: None,
             focus_area: ShellFocus::Content,
             render_ctx: RenderContext::default(),
             sidebar_hits: Vec::new(),
+            header_inspector_hit: None,
+            header_preset_hit: None,
+            compact_prev_hit: None,
+            compact_next_hit: None,
+            scroll_cue_hit: None,
+            inspector_tab_hits: Vec::new(),
+            inspector_copy_hit: None,
+            inspector_close_hit: None,
             content_area: Rect::default(),
             latest_diags,
             anim_tick,
@@ -201,27 +233,25 @@ impl ShowcaseController {
         }
         let profile = preset.to_profile();
         self.engine.sync_client_profile(profile);
-        if self.current_route == ShowcaseRoute::TerminalNative
-            || self.current_route == ShowcaseRoute::Vss
-            || self.current_route == ShowcaseRoute::Layout
-        {
+        if matches!(
+            self.current_route,
+            ShowcaseRoute::TerminalNative
+                | ShowcaseRoute::Vss
+                | ShowcaseRoute::Layout
+                | ShowcaseRoute::Media
+        ) {
             self.engine.reload(self.tab_id);
         }
     }
 
     /// Updates viewport dimensions in [`FyreClientProfile`] on terminal resize.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        let mut profile = self.engine.host().client_profile().clone();
-        if profile.cols == cols && profile.rows == rows {
-            return;
-        }
-        profile.cols = cols;
-        profile.rows = rows;
-        self.engine.sync_client_profile(profile);
+        self.engine.handle_resize(cols, rows);
     }
 
     /// Advances animation state on each timer tick (~60ms).
     pub fn tick(&mut self) {
+        self.inspector_copied_ticks = self.inspector_copied_ticks.saturating_sub(1);
         let running = self
             .state
             .lock()
@@ -236,10 +266,13 @@ impl ShowcaseController {
         }
     }
 
-    /// Syncs render-time diagnostics collected by the renderer into the store & resiliency state.
+    /// Syncs render-time diagnostics and WAI-ARIA live announcements into the session store.
     pub fn commit_render_diagnostics(&mut self) {
         let diags = self.render_ctx.diagnostics.clone();
-        self.session_mut().store.set_render_diagnostics(diags);
+        let live_msg = self.render_ctx.aria_live_announcements.last().cloned();
+        let session = self.session_mut();
+        session.store.set_render_diagnostics(diags);
+        session.aria_live_announcement = live_msg;
         let all = self.session().store.all_diagnostics();
         let summaries: Vec<String> = all
             .iter()
@@ -247,6 +280,62 @@ impl ShowcaseController {
             .collect();
         if let Ok(mut guard) = self.latest_diags.lock() {
             *guard = summaries;
+        }
+    }
+
+    /// Copies the currently displayed Source Inspector text via the built-in OSC-52 clipboard capability.
+    pub fn copy_inspector_source(&mut self) -> Result<String, String> {
+        let (_label, source) = self.inspector_source();
+        let mut payload = String::from("{\"text\":");
+        write_json_string(&mut payload, &source);
+        payload.push('}');
+        let res = self.engine.invoke_capability("clipboard", "write", &payload)?;
+        self.inspector_copied_ticks = 20;
+        if let Ok(fyre_bridge::JsonValue::Object(map)) = fyre_bridge::JsonValue::parse(&res)
+            && let Some(fyre_bridge::JsonValue::String(osc)) = map.get("sequence")
+        {
+            self.last_clipboard_osc52 = Some(osc.clone());
+        }
+        Ok(res)
+    }
+
+    /// Handles a bracketed-paste terminal event (`Event::Paste`), dispatching `FyreInputEvent::Ime`
+    /// and appending pasted text to any focused `TextInput` or active Prompt dialog.
+    pub fn handle_paste(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let clean: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(dialog) = self.session().active_dialog.clone()
+            && matches!(dialog.kind, FyreDialogKind::Prompt { .. })
+        {
+            self.session_mut().dialog_prompt_buffer.push_str(&clean);
+            return;
+        }
+        let target_node = self
+            .session()
+            .focused_node
+            .or_else(|| self.session().store.root_id())
+            .unwrap_or(FyreNodeId(0));
+        self.engine
+            .dispatch_paste_ime(self.tab_id, target_node, &clean);
+        if let Some(focused_id) = self.session().focused_node
+            && self.is_text_input(focused_id)
+            && let Some((attr_id, mut current)) = self.session().store.node(focused_id).map(|n| {
+                let val = n
+                    .control_state
+                    .as_ref()
+                    .and_then(FyreControlState::as_text)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| n.attr("value").unwrap_or("").to_owned());
+                (n.id_attr().unwrap_or("").to_owned(), val)
+            })
+        {
+            current.push_str(&clean);
+            self.apply_control_edit(focused_id, &attr_id, FyreControlState::Text(current));
         }
     }
 
@@ -281,6 +370,8 @@ impl ShowcaseController {
             }
             ShowcaseRoute::Resiliency => build_resiliency_vml(&st, diags.len(), &diags),
             ShowcaseRoute::Benchmark => build_benchmark_vml(&st),
+            ShowcaseRoute::Media => build_media_vml(&st, &profile),
+            ShowcaseRoute::Indicators => build_indicators_vml(&st),
         }
     }
 
@@ -360,6 +451,9 @@ impl ShowcaseController {
                 KeyCode::Char('3') => {
                     self.inspector_tab = InspectorTab::TokensVss;
                     self.inspector_scroll = 0;
+                }
+                KeyCode::Char('c') => {
+                    let _ = self.copy_inspector_source();
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.inspector_scroll = self.inspector_scroll.saturating_add(1);
@@ -524,6 +618,12 @@ impl ShowcaseController {
         let row = mouse.row;
 
         match mouse.kind {
+            MouseEventKind::Moved => {
+                if !self.inspector_open && self.session().active_dialog.is_none() {
+                    let hovered = self.render_ctx.hit_test(col, row);
+                    self.engine.update_hover(self.tab_id, hovered);
+                }
+            }
             MouseEventKind::ScrollDown => {
                 if self.inspector_open {
                     self.inspector_scroll = self.inspector_scroll.saturating_add(3);
@@ -564,11 +664,84 @@ impl ShowcaseController {
                     return;
                 }
 
+                // 2. Source Inspector modal clicks (tabs, OSC-52 Copy, close button, header [i])
                 if self.inspector_open {
+                    if self
+                        .inspector_close_hit
+                        .is_some_and(|r| rect_contains(r, col, row))
+                        || self
+                            .header_inspector_hit
+                            .is_some_and(|r| rect_contains(r, col, row))
+                    {
+                        self.inspector_open = false;
+                        return;
+                    }
+                    if self
+                        .inspector_copy_hit
+                        .is_some_and(|r| rect_contains(r, col, row))
+                    {
+                        let _ = self.copy_inspector_source();
+                        return;
+                    }
+                    for &(rect, tab) in &self.inspector_tab_hits {
+                        if rect_contains(rect, col, row) {
+                            self.inspector_tab = tab;
+                            self.inspector_scroll = 0;
+                            return;
+                        }
+                    }
                     return;
                 }
 
-                // 2. Lifecycle overlay local action button clicks
+                // 3. Header shell buttons ([i] Source toggle + Target Preset pill)
+                if self
+                    .header_inspector_hit
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.inspector_open = true;
+                    self.inspector_scroll = 0;
+                    return;
+                }
+                if self
+                    .header_preset_hit
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    let next_preset = self
+                        .state
+                        .lock()
+                        .map(|s| s.active_preset.next())
+                        .unwrap_or(TargetPreset::Desktop);
+                    self.apply_target_preset(next_preset);
+                    return;
+                }
+
+                // 4. Compact top route strip `<` / `>` arrows
+                if self
+                    .compact_prev_hit
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.select_route(self.current_route.prev());
+                    return;
+                }
+                if self
+                    .compact_next_hit
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.select_route(self.current_route.next());
+                    return;
+                }
+
+                // 5. Bottom `"↓ N more lines"` scroll cue
+                if self
+                    .scroll_cue_hit
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    let max_s = self.render_ctx.max_scroll;
+                    self.session_mut().scroll_by(8, max_s);
+                    return;
+                }
+
+                // 6. Lifecycle overlay local action button clicks
                 if let Some(action) = self
                     .render_ctx
                     .hit_test_lifecycle_action(col, row)
@@ -578,7 +751,7 @@ impl ShowcaseController {
                     return;
                 }
 
-                // 3. Sidebar / compact top route strip clicks
+                // 7. Sidebar / compact top route strip clicks
                 for &(rect, route) in &self.sidebar_hits {
                     if rect_contains(rect, col, row) {
                         self.select_route(route);
@@ -587,7 +760,7 @@ impl ShowcaseController {
                     }
                 }
 
-                // 4. Interactive VML content widget clicks
+                // 8. Interactive VML content widget clicks
                 if let Some(node_id) = self.render_ctx.hit_test(col, row) {
                     self.focus_area = ShellFocus::Content;
                     self.session_mut().focused_node = Some(node_id);
@@ -1216,6 +1389,70 @@ impl ShowcaseController {
                 }
                 self.engine.reload(self.tab_id);
             }
+
+            // 15 Media & Icons
+            "media-sample-ember"
+            | "media-sample-spectrum"
+            | "media-sample-topology"
+            | "media-sample-checker"
+            | "media-sample-broken" => {
+                let sample = attr_id.trim_start_matches("media-sample-").to_owned();
+                if let Ok(mut st) = self.state.lock() {
+                    st.media_sample = sample;
+                }
+                self.engine.reload(self.tab_id);
+            }
+
+            // 16 Indicators
+            "ind-inc" => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.ind_progress = (st.ind_progress + 0.10).min(1.0);
+                    st.ind_aria_note = format!("Rollout progress increased to {:.0}%", st.ind_progress * 100.0);
+                }
+                self.engine.reload(self.tab_id);
+            }
+            "ind-dec" => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.ind_progress = (st.ind_progress - 0.10).max(0.0);
+                    st.ind_aria_note = format!("Rollout progress decreased to {:.0}%", st.ind_progress * 100.0);
+                }
+                self.engine.reload(self.tab_id);
+            }
+            "ind-toggle-indet" => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.ind_indeterminate = !st.ind_indeterminate;
+                    st.ind_aria_note = if st.ind_indeterminate {
+                        "Progress switched to indeterminate activity mode".to_owned()
+                    } else {
+                        format!("Progress determinate at {:.0}%", st.ind_progress * 100.0)
+                    };
+                }
+                self.engine.reload(self.tab_id);
+            }
+            "ind-cycle-status" => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.ind_status = match st.ind_status.as_str() {
+                        "online" => "degraded",
+                        "degraded" => "syncing",
+                        "syncing" => "offline",
+                        "offline" => "error",
+                        _ => "online",
+                    }
+                    .to_owned();
+                    st.ind_aria_note = format!("Cluster status changed to {}", st.ind_status.to_ascii_uppercase());
+                }
+                self.engine.reload(self.tab_id);
+            }
+            "ind-reset" => {
+                if let Ok(mut st) = self.state.lock() {
+                    let def = ShowcaseState::default();
+                    st.ind_progress = def.ind_progress;
+                    st.ind_indeterminate = def.ind_indeterminate;
+                    st.ind_status = def.ind_status;
+                    st.ind_aria_note = def.ind_aria_note;
+                }
+                self.engine.reload(self.tab_id);
+            }
             _ => {
                 let _ = tag;
             }
@@ -1580,6 +1817,22 @@ fn register_all_routes(
         host.register_route("/benchmark", move |_| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_benchmark_vml(&guard))
+        });
+    }
+    // 15 Media & Icons
+    {
+        let st = Arc::clone(state);
+        host.register_route("/media", move |profile| {
+            let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
+            FyreRouteResponse::vml(build_media_vml(&guard, profile))
+        });
+    }
+    // 16 Indicators
+    {
+        let st = Arc::clone(state);
+        host.register_route("/indicators", move |_| {
+            let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
+            FyreRouteResponse::vml(build_indicators_vml(&guard))
         });
     }
 }

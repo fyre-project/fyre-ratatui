@@ -1,7 +1,10 @@
-//! End-to-end tests for all 14 routes, responsive wide/narrow layouts, interactive events,
-//! navigation stack, PWA offline lifecycle overlays, fault isolation, and 200-op benchmark.
+//! End-to-end tests for all 16 routes, responsive wide/narrow layouts, interactive events,
+//! navigation stack, PWA offline lifecycle overlays, fault isolation, 200-op benchmark,
+//! clickable syntax-highlighted Source Inspector with OSC-52 Copy, hover, and bracketed paste.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use fyre_bridge::{
     FyreClientProfile, FyreColorScheme, FyreConnectionState, FyreControlState, FyreHost,
 };
@@ -14,7 +17,8 @@ fn key(code: KeyCode) -> KeyEvent {
 }
 
 #[test]
-fn all_14_routes_render_cleanly_at_wide_and_narrow_with_zero_diagnostics() {
+fn all_16_routes_render_cleanly_at_wide_and_narrow_with_zero_diagnostics() {
+    assert_eq!(ShowcaseRoute::ALL.len(), 16);
     let mut app = ShowcaseApp::new(ShowcaseController::new(TargetPreset::Desktop.to_profile()));
 
     for route in ShowcaseRoute::ALL {
@@ -48,7 +52,7 @@ fn all_14_routes_render_cleanly_at_wide_and_narrow_with_zero_diagnostics() {
             route.path()
         );
         assert!(
-            narrow.contains(&format!("FYRE [{:02}/14]", route.index() + 1)),
+            narrow.contains(&format!("FYRE [{:02}/16]", route.index() + 1)),
             "route {} missing compact top route strip at 64 cols:\n{narrow}",
             route.path()
         );
@@ -339,4 +343,147 @@ fn resiliency_fault_isolation_and_benchmark_200_op_burst_and_inspector() {
 
     // Silence unused imports if any future refactor trims them
     let _ = (FyreClientProfile::default(), app.controller.engine.host().client_profile());
+}
+
+fn click(col: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn media_and_indicators_routes_interact_and_announce_aria_live() {
+    let mut app = ShowcaseApp::new(ShowcaseController::with_route(
+        TargetPreset::Desktop.to_profile(),
+        ShowcaseRoute::Media,
+    ));
+    let initial = app.render_dump(120, 36, false);
+    assert!(initial.contains('▀'));
+    assert!(initial.contains("✦ sparkles"));
+    assert!(app.controller.session().store.all_diagnostics().is_empty());
+
+    assert!(app.controller.activate_element_by_id("media-sample-broken"));
+    let fallback = app.render_dump(120, 36, false);
+    assert!(fallback.contains("[IMG: Remote artwork unavailable"));
+    assert!(app.controller.session().store.all_diagnostics().is_empty());
+
+    // Switch to /indicators
+    app.controller.select_route(ShowcaseRoute::Indicators);
+    let ind0 = app.render_dump(120, 36, false);
+    assert!(ind0.contains("72%"));
+    assert!(ind0.contains("ARIA: System health nominal (72%)"));
+    assert!(app.controller.session().store.all_diagnostics().is_empty());
+
+    assert!(app.controller.activate_element_by_id("ind-inc"));
+    assert!(app.controller.activate_element_by_id("ind-cycle-status"));
+    let ind1 = app.render_dump(120, 36, false);
+    assert!(ind1.contains("82%"));
+    assert!(ind1.contains("Degraded Latency"));
+    assert!(ind1.contains("ARIA: Cluster status changed to DEGRADED"));
+}
+
+#[test]
+fn clickable_inspector_tabs_osc52_copy_header_pills_compact_arrows_scroll_cue_hover_and_paste() {
+    let mut app = ShowcaseApp::new(ShowcaseController::with_route(
+        TargetPreset::Desktop.to_profile(),
+        ShowcaseRoute::Counter,
+    ));
+    let _ = app.render_dump(120, 36, false);
+
+    // 1. Click header [i] pill -> opens Source Inspector
+    let insp_rect = app.controller.header_inspector_hit.expect("header [i] hit rect");
+    app.controller.handle_mouse(click(insp_rect.x, insp_rect.y));
+    assert!(app.controller.inspector_open);
+    let insp_frame = app.render_dump(120, 36, false);
+    assert!(insp_frame.contains("[Copy]"));
+
+    // 2. Click Inspector tab [2] ratatui.vss & [3] tokens.vss
+    let vss_rect = app
+        .controller
+        .inspector_tab_hits
+        .iter()
+        .find(|(_, t)| *t == InspectorTab::RatatuiVss)
+        .map(|(r, _)| *r)
+        .expect("ratatui.vss tab hit rect");
+    app.controller.handle_mouse(click(vss_rect.x, vss_rect.y));
+    assert_eq!(app.controller.inspector_tab, InspectorTab::RatatuiVss);
+    let _ = app.render_dump(120, 36, false);
+
+    // 3. Click OSC-52 [Copy] button -> emits OSC-52 escape sequence and displays [Copied!]
+    let copy_rect = app.controller.inspector_copy_hit.expect("inspector [Copy] hit rect");
+    app.controller.handle_mouse(click(copy_rect.x, copy_rect.y));
+    assert!(app.controller.last_clipboard_osc52.as_deref().is_some_and(|s| s.starts_with("\x1b]52;c;")));
+    let copied_frame = app.render_dump(120, 36, false);
+    assert!(copied_frame.contains("[Copied!]"));
+
+    // 4. Click [×] close button -> closes Inspector
+    let close_rect = app.controller.inspector_close_hit.expect("inspector close hit rect");
+    app.controller.handle_mouse(click(close_rect.x, close_rect.y));
+    assert!(!app.controller.inspector_open);
+    let _ = app.render_dump(120, 36, false);
+
+    // 5. Click header Target Preset pill -> cycles Desktop -> Narrow
+    let preset_rect = app.controller.header_preset_hit.expect("header preset pill hit rect");
+    app.controller.handle_mouse(click(preset_rect.x, preset_rect.y));
+    assert_eq!(
+        app.controller.state.lock().unwrap().active_preset,
+        TargetPreset::Narrow
+    );
+
+    // 6. Narrow 64x22: click compact `>` and `<` route arrows
+    app.controller.apply_target_preset(TargetPreset::Desktop);
+    app.controller.resize(64, 22);
+    let _ = app.render_dump(64, 22, false);
+    let next_rect = app.controller.compact_next_hit.expect("compact > arrow rect");
+    app.controller.handle_mouse(click(next_rect.x, next_rect.y));
+    assert_eq!(app.controller.current_route, ShowcaseRoute::TerminalNative);
+
+    let _ = app.render_dump(64, 22, false);
+    let prev_rect = app.controller.compact_prev_hit.expect("compact < arrow rect");
+    app.controller.handle_mouse(click(prev_rect.x, prev_rect.y));
+    assert_eq!(app.controller.current_route, ShowcaseRoute::Counter);
+
+    // 7. Scroll cue on tall page (/charts at 64x18) is clickable and scrolls down
+    app.controller.select_route(ShowcaseRoute::Charts);
+    let tall = app.render_dump(64, 18, false);
+    assert!(tall.contains("more lines"));
+    let cue_rect = app.controller.scroll_cue_hit.expect("bottom scroll cue rect");
+    assert_eq!(app.controller.session().scroll_offset, 0);
+    app.controller.handle_mouse(click(cue_rect.x, cue_rect.y));
+    assert!(app.controller.session().scroll_offset > 0);
+
+    // 8. Live hover tracking via MouseEventKind::Moved + bracketed paste into /forms TextInput
+    app.controller.resize(120, 36);
+    app.controller.select_route(ShowcaseRoute::Forms);
+    let _ = app.render_dump(120, 36, false);
+    let user_id = app
+        .controller
+        .session()
+        .store
+        .find_by_attr_id("form-username")
+        .unwrap()
+        .id;
+    let user_rect = app
+        .controller
+        .render_ctx
+        .hit_rects
+        .iter()
+        .find(|(_, id)| *id == user_id)
+        .map(|(r, _)| *r)
+        .expect("form-username hit rect");
+    app.controller.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: user_rect.x,
+        row: user_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.controller.session().hovered_node, Some(user_id));
+
+    app.controller.session_mut().focused_node = Some(user_id);
+    app.controller.handle_paste(".fyre");
+    let after_paste = app.render_dump(120, 36, false);
+    assert!(after_paste.contains("ada.lovelace.fyre"));
 }

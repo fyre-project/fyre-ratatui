@@ -1655,3 +1655,422 @@ fn vml_serialize_round_trips_and_crane_mock_version_is_non_empty() {
     assert_eq!(reparsed.root.children[0].attr("title"), Some("Hello & World"));
     assert_eq!(reparsed.root.children[0].text_content(), "Hi");
 }
+
+// ============================================================================
+// 6. crane-mock v0.2.0 Parity: DialectManifest, Hooks, Geometry, DevTools, Disk Cache
+// ============================================================================
+
+#[test]
+fn crane_mock_v0_2_0_dialect_manifest_roundtrip_and_pascal_case_link() {
+    assert_eq!(fyre_bridge::crane_mock_version(), "0.2.0");
+
+    let mut host = LocalVmlMockHost::default();
+    let manifest = fyre_bridge::FyreDialectManifest {
+        dialect: FYRE_DIALECT.to_owned(),
+        content_type: VML_MEDIA_TYPE.to_owned(),
+        vss_media_type: VSS_MEDIA_TYPE.to_owned(),
+        elements: vec![
+            fyre_bridge::FyreElementDefinitionSpec {
+                tag_name: "Link".to_owned(), // PascalCase Link accepted after crane-mock 1179c88!
+                observed_attributes: vec!["href".to_owned(), "label".to_owned()],
+                form_associated: false,
+                control_state_schema: fyre_bridge::FyreControlStateSchema::None,
+                default_aria_role: "link".to_owned(),
+                template_slots: vec![],
+                context_specific_modifiers: false,
+                js_properties: vec!["href".to_owned()],
+                js_methods: vec!["click".to_owned()],
+                dispatched_events: vec!["activate".to_owned()],
+            },
+            fyre_bridge::FyreElementDefinitionSpec {
+                tag_name: "Slider".to_owned(),
+                observed_attributes: vec!["value".to_owned(), "min".to_owned(), "max".to_owned()],
+                form_associated: true,
+                control_state_schema: fyre_bridge::FyreControlStateSchema::Numeric,
+                default_aria_role: "slider".to_owned(),
+                template_slots: vec!["thumb".to_owned()],
+                context_specific_modifiers: true,
+                js_properties: vec!["value".to_owned()],
+                js_methods: vec![],
+                dispatched_events: vec!["input".to_owned(), "change".to_owned()],
+            },
+        ],
+        modifiers: vec!["fg".to_owned(), "border".to_owned()],
+        native_functions: vec!["focusNode".to_owned()],
+        capability_ids: vec!["clipboard".to_owned(), "haptics".to_owned()],
+    };
+
+    assert!(host.register_dialect_manifest(&manifest));
+    let queried = host
+        .query_dialect_manifest()
+        .expect("crane-mock should return registered DialectManifest");
+    assert_eq!(queried, manifest);
+
+    let json = LocalVmlMockHost::dialect_manifest_to_json(&manifest)
+        .expect("crane_wire_to_json(CRANE_WIRE_KIND_DIALECT_MANIFEST) should succeed");
+    assert!(json.contains("\"Link\""));
+    assert!(json.contains("\"ratatui\""));
+    assert!(json.contains("\"clipboard\""));
+}
+
+#[test]
+fn crane_mock_v0_2_0_capability_and_native_function_hooks() {
+    use std::sync::Arc;
+
+    let mut host = LocalVmlMockHost::default();
+    host.register_capability_id("clipboard");
+    host.register_capability_id("haptics");
+    let ids = host.query_capability_ids();
+    assert!(ids.contains(&"clipboard".to_owned()));
+    assert!(ids.contains(&"haptics".to_owned()));
+
+    host.set_capability_hook(Some(Arc::new(|cap_id, method, payload| {
+        Ok(format!("{{\"cap\":\"{cap_id}\",\"method\":\"{method}\",\"len\":{}}}", payload.len()))
+    })));
+    let res = host
+        .invoke_capability("clipboard", "write", "{\"text\":\"hi\"}")
+        .expect("capability hook invocation succeeds");
+    assert!(res.contains("\"cap\":\"clipboard\""));
+    assert!(res.contains("\"method\":\"write\""));
+
+    host.unregister_capability_id("haptics");
+    assert!(!host.query_capability_ids().contains(&"haptics".to_owned()));
+
+    let tab = host.create_tab(None);
+    host.set_native_function_hook(Some(Arc::new(|tab_id, node_id, fn_name, arg_json| {
+        Ok(format!(
+            "{{\"tab\":{},\"node\":{},\"fn\":\"{fn_name}\",\"arg\":{arg_json}}}",
+            tab_id.0, node_id.0
+        ))
+    })));
+    let fn_res = host
+        .invoke_native_function(tab, FyreNodeId(99), "measure", "{\"units\":\"cells\"}")
+        .expect("native function hook invocation succeeds");
+    assert!(fn_res.contains(&format!("\"tab\":{}", tab.0)));
+    assert!(fn_res.contains("\"node\":99"));
+    assert!(fn_res.contains("\"fn\":\"measure\""));
+    // Non-existent tab_id returns Err (NoSuchTab)
+    assert!(
+        host.invoke_native_function(fyre_bridge::FyreTabId(9999), FyreNodeId(1), "measure", "{}")
+            .is_err()
+    );
+}
+
+#[test]
+fn crane_mock_v0_2_0_devtools_start_query_stop() {
+    let mut host = LocalVmlMockHost::default();
+    let opts = fyre_bridge::FyreDevToolsOptions {
+        enabled: true,
+        host: "127.0.0.1".to_owned(),
+        port: 9229,
+        enable_mcp: true,
+        mcp_port: 9230,
+    };
+    let info = host
+        .start_devtools(&opts)
+        .expect("start_devtools should succeed");
+    assert!(info.active);
+    assert_eq!(info.port, 9229);
+    assert!(!info.inspector_url.is_empty());
+
+    let queried = host
+        .query_devtools_info()
+        .expect("query_devtools_info should succeed");
+    assert!(queried.active);
+    assert_eq!(queried.port, 9229);
+
+    host.stop_devtools();
+    let after = host
+        .query_devtools_info()
+        .expect("query_devtools_info after stop");
+    assert!(!after.active);
+}
+
+#[test]
+fn geometry_snapshot_binds_all_14_crane_geometry_functions() {
+    let geo = fyre_bridge::GeometrySnapshot::new();
+    assert_eq!(geo.tracked_count(), 0);
+
+    let vp = fyre_bridge::FyreViewportMetrics {
+        width: 120.0,
+        height: 40.0,
+        scale_factor: 1.0,
+        refresh_rate_hz: 60.0,
+    };
+    geo.update_viewport(vp);
+    assert_eq!(geo.viewport(), vp);
+
+    let bg_rect = fyre_bridge::FyreRect { x: 0.0, y: 0.0, width: 100.0, height: 30.0 };
+    let fg_rect = fyre_bridge::FyreRect { x: 10.0, y: 5.0, width: 20.0, height: 3.0 };
+    let scroll = fyre_bridge::FyreScrollMetrics {
+        offset_x: 0.0,
+        offset_y: 4.0,
+        content_width: 100.0,
+        content_height: 80.0,
+        viewport_width: 100.0,
+        viewport_height: 30.0,
+    };
+
+    geo.update_node(FyreNodeId(1), bg_rect, true, 1, Some(scroll), Some("Container"));
+    geo.update_node(FyreNodeId(2), fg_rect, true, 10, None, Some("Submit"));
+    assert_eq!(geo.tracked_count(), 2);
+    assert!(geo.is_rendered(FyreNodeId(1)));
+    assert!(geo.is_rendered(FyreNodeId(2)));
+    assert_eq!(geo.layout_box(FyreNodeId(2)), Some(fg_rect));
+    assert_eq!(geo.rendered_text(FyreNodeId(2)).as_deref(), Some("Submit"));
+    assert_eq!(geo.scroll_metrics(FyreNodeId(1)), Some(scroll));
+
+    // Higher z-order node wins hit test inside overlap
+    assert_eq!(geo.hit_test(15.0, 6.0), Some(FyreNodeId(2)));
+    assert_eq!(geo.hit_test(50.0, 20.0), Some(FyreNodeId(1)));
+    assert_eq!(geo.hit_test(115.0, 39.0), None);
+
+    // Update scroll independently
+    let scroll2 = fyre_bridge::FyreScrollMetrics { offset_y: 12.0, ..scroll };
+    geo.update_scroll(FyreNodeId(1), scroll2);
+    assert_eq!(geo.scroll_metrics(FyreNodeId(1)), Some(scroll2));
+
+    // Remove single node, then reset
+    geo.remove_node(FyreNodeId(2));
+    assert_eq!(geo.tracked_count(), 1);
+    assert!(!geo.is_rendered(FyreNodeId(2)));
+
+    geo.reset();
+    assert_eq!(geo.tracked_count(), 0);
+}
+
+#[test]
+fn bridge_all_13_render_ops_and_control_state_bounds_selection() {
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route(
+        "/controls13",
+        r#"<VStack id="root">
+          <TextInput id="inp" value="hello" selectionStart="1" selectionEnd="4" />
+          <Slider id="sld" value="50" min="10" max="90" step="5" />
+        </VStack>"#,
+    );
+    let tab = host.create_tab(Some("/controls13"));
+    let snap = host.node_snapshot(tab).unwrap();
+    let inp_id = snap.find_by_attr_id("inp").unwrap().id;
+    let sld_id = snap.find_by_attr_id("sld").unwrap().id;
+
+    let inp_state = snap.find_by_id(inp_id).unwrap().control_state.as_ref().unwrap();
+    assert_eq!(inp_state.as_text(), Some("hello"));
+    assert_eq!(inp_state.selection_start(), Some(1));
+    assert_eq!(inp_state.selection_end(), Some(4));
+
+    let sld_state = snap.find_by_id(sld_id).unwrap().control_state.as_ref().unwrap();
+    assert_eq!(sld_state.as_number(), Some(50.0));
+    assert_eq!(sld_state.min(), Some(10.0));
+    assert_eq!(sld_state.max(), Some(90.0));
+    assert_eq!(sld_state.step(), Some(5.0));
+
+    // Emit the 5 newly wired RenderOps: SetControlState, SetFocus, SetInteractionStates, ScrollTo, ScrollIntoView
+    let commit = host
+        .emit_ops(
+            tab,
+            vec![
+                RenderOp::SetControlState {
+                    node_id: sld_id,
+                    state: FyreControlState::NumberWithBounds {
+                        value: 75.0,
+                        min: Some(10.0),
+                        max: Some(90.0),
+                        step: Some(5.0),
+                    },
+                },
+                RenderOp::SetFocus { node_id: Some(inp_id) },
+                RenderOp::SetInteractionStates {
+                    node_id: inp_id,
+                    states: FyreInteractionStates::FOCUS.union(FyreInteractionStates::HOVER),
+                },
+                RenderOp::ScrollTo { node_id: FyreNodeId(1), x: 0.0, y: 12.0, animated: true },
+                RenderOp::ScrollIntoView {
+                    node_id: sld_id,
+                    anchor: fyre_bridge::FyreScrollAnchor::Center,
+                    animated: false,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(commit.ops.len(), 5);
+    assert!(matches!(commit.ops[0], RenderOp::SetControlState { .. }));
+    assert!(matches!(commit.ops[1], RenderOp::SetFocus { node_id: Some(id) } if id == inp_id));
+    assert!(matches!(commit.ops[2], RenderOp::SetInteractionStates { .. }));
+    assert!(matches!(commit.ops[3], RenderOp::ScrollTo { y, .. } if (y - 12.0).abs() < f64::EPSILON));
+    assert!(matches!(commit.ops[4], RenderOp::ScrollIntoView { anchor: fyre_bridge::FyreScrollAnchor::Center, .. }));
+}
+
+#[test]
+fn bridge_console_events_connection_state_launch_history_delta_and_preferences() {
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route("/p1", "<Block id=\"p1\"><Text>One</Text></Block>");
+    host.register_static_route("/p2", "<Block id=\"p2\"><Text>Two</Text></Block>");
+    host.register_static_route("/p3", "<Block id=\"p3\"><Text>Three</Text></Block>");
+
+    let events = host.subscribe_events();
+    let tab = host.create_tab(Some("/p1"));
+    host.navigate(tab, "/p2");
+    host.navigate(tab, "/p3");
+
+    // go_history(-2) jumps straight back to /p1
+    assert!(host.go_history(tab, -2));
+    assert!(host.node_snapshot(tab).unwrap().find_by_attr_id("p1").is_some());
+    assert!(host.go_history(tab, 2));
+    assert!(host.node_snapshot(tab).unwrap().find_by_attr_id("p3").is_some());
+
+    // same_document_replace updates root without growing history stack
+    assert!(host.same_document_replace(tab, "/p3#updated", "<Block id=\"p3b\"><Text>Replaced</Text></Block>"));
+    assert!(host.node_snapshot(tab).unwrap().find_by_attr_id("p3b").is_some());
+
+    // Console, Launch connection state, preferences, memory pressure, flush storage, reachability, viewport, visibility, resync
+    host.emit_console(fyre_bridge::FyreConsoleLevel::Warning, "test console warning");
+    host.simulate_connection_state(tab, FyreConnectionState::Launch);
+    host.set_preferences(fyre_bridge::FyreUserPreferences::default());
+    host.notify_memory_pressure(fyre_bridge::FyreMemoryPressureLevel::Warning);
+    host.flush_storage();
+    host.set_network_reachability(fyre_bridge::FyreReachabilityState::default());
+    host.set_viewport(
+        tab,
+        fyre_bridge::FyreViewportMetrics {
+            width: 100.0,
+            height: 30.0,
+            scale_factor: 1.0,
+            refresh_rate_hz: 60.0,
+        },
+    );
+    host.set_visibility(tab, true);
+    host.request_resync(tab);
+
+    let drained: Vec<_> = events.try_iter().collect();
+    assert!(drained.iter().any(|e| matches!(
+        e,
+        FyreHostEvent::Console(msg)
+            if msg.level == fyre_bridge::FyreConsoleLevel::Warning
+            && msg.message == "test console warning"
+            && msg.to_diagnostic().code == fyre_bridge::diag_codes::CONSOLE_MESSAGE
+    )));
+    assert!(drained.iter().any(|e| matches!(
+        e,
+        FyreHostEvent::ConnectionChanged { state: FyreConnectionState::Launch, .. }
+    )));
+}
+
+#[test]
+fn bridge_custom_event_json_validation_and_diagnostic_dedupe_ring() {
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route("/ev", "<Button id=\"b\">Go</Button>");
+    let events = host.subscribe_events();
+    let tab = host.create_tab(Some("/ev"));
+    let btn_id = host.node_snapshot(tab).unwrap().find_by_attr_id("b").unwrap().id;
+
+    // Invalid JSON detail on CustomEventJson emits FYRE-EVT-001 diagnostic!
+    host.dispatch_input(
+        tab,
+        FyreInputEvent::CustomEventJson {
+            node_id: btn_id,
+            name: "my-event".to_owned(),
+            detail_json: "{not valid json".to_owned(),
+        },
+    );
+    let drained: Vec<_> = events.try_iter().collect();
+    assert!(drained.iter().any(|e| matches!(
+        e,
+        FyreHostEvent::Diagnostic { diagnostic, .. }
+            if diagnostic.code == fyre_bridge::diag_codes::EVT_INVALID_JSON
+    )));
+
+    // Dedupe ring holds up to 1024 unique keys and deduplicates repeats
+    let mut log = fyre_bridge::FyreDiagnosticLog::new();
+    assert!(log.record(fyre_bridge::FyreDiagnostic::warning("FYRE-MOD-001", "dup")));
+    assert!(!log.record(fyre_bridge::FyreDiagnostic::warning("FYRE-MOD-001", "dup")));
+    for i in 0..1100 {
+        log.record(fyre_bridge::FyreDiagnostic::warning("FYRE-MOD-001", format!("msg-{i}")));
+    }
+    assert_eq!(log.dedupe_ring_len(), fyre_bridge::MAX_DIAGNOSTIC_DEDUPE_KEYS);
+}
+
+#[test]
+fn lifecycle_tier2_per_origin_disk_json_cache_persists_across_instances() {
+    let cache_dir = std::env::temp_dir().join(format!(
+        "fyre-bridge-tier2-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    {
+        let mut store = FyreLifecycleTemplateStore::with_cache_dir(&cache_dir);
+        store.set_origin_from_url("https://alpha.fyre.dev/page");
+        let tpl = FyreLifecycleTemplate {
+            kind: FyreLifecycleTemplateKind::Disconnected,
+            presentation: FyreLifecyclePresentation::Overlay,
+            root: FyreSubtreeNode::element(FyreNodeId(42), "Block")
+                .with_attr("title", "Alpha Disk Offline"),
+        };
+        store.set_live_templates(vec![tpl], true);
+        assert_eq!(store.cached_origin_count(), 1);
+    }
+
+    // Reload into a brand-new store from disk and verify schemaVersion=1 & origin isolation!
+    let mut reloaded = FyreLifecycleTemplateStore::with_cache_dir(&cache_dir);
+    reloaded.set_origin_from_url("https://alpha.fyre.dev/other");
+    let (tpl, tier) = reloaded.resolve(FyreLifecycleTemplateKind::Disconnected).unwrap();
+    assert_eq!(tier, FyreLifecycleTemplateTier::PersistedHead);
+    assert_eq!(tpl.root.attr("title"), Some("Alpha Disk Offline"));
+
+    // Different origin does NOT inherit Alpha's persisted template
+    reloaded.set_origin_from_url("https://beta.fyre.dev/");
+    let (_beta_tpl, beta_tier) = reloaded.resolve(FyreLifecycleTemplateKind::Disconnected).unwrap();
+    assert_eq!(beta_tier, FyreLifecycleTemplateTier::BuiltIn);
+
+    // LRU cap of 32 origins
+    for i in 0..40 {
+        reloaded.set_active_origin(format!("https://origin-{i}.fyre.dev"));
+        reloaded.set_persisted_template(FyreLifecycleTemplate {
+            kind: FyreLifecycleTemplateKind::Error,
+            presentation: FyreLifecyclePresentation::Replace,
+            root: FyreSubtreeNode::element(FyreNodeId(1), "Block"),
+        });
+    }
+    assert!(reloaded.cached_origin_count() <= fyre_bridge::MAX_LIFECYCLE_CACHED_ORIGINS);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn profile_osc11_colorfgbg_parsers_and_multi_tab_media_reeval() {
+    assert_eq!(
+        fyre_bridge::parse_osc11_rgb_response("\x1b]11;rgb:ffff/ffff/ffff\x07"),
+        Some(FyreColorScheme::Light)
+    );
+    assert_eq!(
+        fyre_bridge::parse_osc11_rgb_response("\x1b]11;rgb:0f0f/1717/2a2a\x1b\\"),
+        Some(FyreColorScheme::Dark)
+    );
+    assert_eq!(fyre_bridge::parse_colorfgbg("0;15"), Some(FyreColorScheme::Light));
+    assert_eq!(fyre_bridge::parse_colorfgbg("15;0"), Some(FyreColorScheme::Dark));
+
+    // Multi-tab reactive sync_client_profile re-evaluates @media across ALL open tabs!
+    let mut host = LocalVmlMockHost::default();
+    let vml = r#"<vml>
+      <head><style type="text/ratatui+vss">
+        @media (prefers-color-scheme: light) { Block { fg(black); } }
+        @media (prefers-color-scheme: dark) { Block { fg(white); } }
+      </style></head>
+      <body><Block id="card"/></body>
+    </vml>"#;
+    host.register_static_route("/t1", vml);
+    host.register_static_route("/t2", vml);
+    let tab1 = host.create_tab(Some("/t1"));
+    let tab2 = host.create_tab(Some("/t2"));
+
+    host.sync_client_profile(FyreClientProfile {
+        color_scheme: FyreColorScheme::Light,
+        ..FyreClientProfile::default()
+    });
+    for t in [tab1, tab2] {
+        let snap = host.node_snapshot(t).unwrap();
+        let styles = &snap.find_by_attr_id("card").unwrap().resolved_styles;
+        assert_eq!(styles, &vec!["fg(black)".to_owned()]);
+    }
+}

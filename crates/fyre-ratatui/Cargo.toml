@@ -10,3 +10,7 @@ authors.workspace = true
 fyre-bridge = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
+
+[[example]]
+name = "fyre_starter"
+path = "../../examples/fyre_starter.rs"

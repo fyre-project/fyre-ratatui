@@ -33,7 +33,7 @@ Commands:
   test                 Run the full workspace test suite
   build                Build all workspace crates and the fyre-ratatui binary
   clippy               Run strict workspace clippy (-D warnings)
-  run [cli-args...]    Launch the interactive 14-screen TUI showcase
+  run [cli-args...]    Launch the interactive 16-screen TUI showcase
   dump [cli-args...]   Render a headless TestBackend frame to stdout
 
 Examples:

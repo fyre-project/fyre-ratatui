@@ -6,7 +6,11 @@ use std::collections::BTreeMap;
 use crate::VML_MEDIA_TYPE;
 use crate::profile::{FyreClientProfile, FyreColorScheme};
 use crate::types::{
-    FyreControlState, FyreInteractionStates, FyreNodeId, FyreNodeKind, FyreSubtreeNode,
+    FyreConnectionState, FyreConsoleLevel, FyreConsoleMessage, FyreControlState,
+    FyreControlStateSchema, FyreDevToolsInfo, FyreDevToolsOptions, FyreDialectManifest,
+    FyreElementDefinitionSpec, FyreInteractionStates, FyreNavigationKind, FyreNodeId,
+    FyreNodeKind, FyrePresentationHint, FyreReachabilityState, FyreSubtreeNode,
+    FyreUserPreferences,
 };
 
 pub const WIRE_MAGIC: u32 = 0x4659_5201;
@@ -121,9 +125,21 @@ impl WireControlState {
             Some(FyreControlState::Text(v)) => {
                 Self::Text { value: v.clone(), selection_start: None, selection_end: None }
             }
+            Some(FyreControlState::TextWithSelection {
+                value,
+                selection_start,
+                selection_end,
+            }) => Self::Text {
+                value: value.clone(),
+                selection_start: *selection_start,
+                selection_end: *selection_end,
+            },
             Some(FyreControlState::Bool(b)) => Self::Checked(*b),
             Some(FyreControlState::Number(n)) => {
                 Self::Numeric { value: *n, min: None, max: None, step: None }
+            }
+            Some(FyreControlState::NumberWithBounds { value, min, max, step }) => {
+                Self::Numeric { value: *value, min: *min, max: *max, step: *step }
             }
             Some(FyreControlState::Selection(s)) => {
                 if s.is_empty() { Self::Selection(Vec::new()) } else { Self::Selection(vec![s.clone()]) }
@@ -135,12 +151,20 @@ impl WireControlState {
     pub fn to_fyre(&self) -> Option<FyreControlState> {
         match self {
             Self::None => None,
-            Self::Text { value, .. } => Some(FyreControlState::Text(value.clone())),
+            Self::Text { value, selection_start, selection_end } => {
+                Some(FyreControlState::text_with_selection(
+                    value.clone(),
+                    *selection_start,
+                    *selection_end,
+                ))
+            }
             Self::Checked(b) => Some(FyreControlState::Bool(*b)),
             Self::Selection(items) => {
                 Some(FyreControlState::Selection(items.first().cloned().unwrap_or_default()))
             }
-            Self::Numeric { value, .. } => Some(FyreControlState::Number(*value)),
+            Self::Numeric { value, min, max, step } => {
+                Some(FyreControlState::number_with_bounds(*value, *min, *max, *step))
+            }
             Self::Date(s) | Self::Color(s) => Some(FyreControlState::Text(s.clone())),
             Self::MultiDate(items) => Some(FyreControlState::Selection(items.join(","))),
         }
@@ -293,6 +317,8 @@ pub enum WireRenderOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WireRenderCommit {
+    pub tab_id: u64,
+    pub sequence: u64,
     pub style_table: Vec<String>,
     pub ops: Vec<WireRenderOp>,
 }
@@ -300,9 +326,12 @@ pub struct WireRenderCommit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireNavigationEvent {
     pub tab_id: u64,
+    pub kind: FyreNavigationKind,
     pub url: String,
     pub title: Option<String>,
     pub entry_index: i32,
+    pub entry_key: String,
+    pub presentation_hint: FyrePresentationHint,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,8 +363,17 @@ pub enum WireInputEvent {
     Activate(u64),
     EditControl { node_id: u64, state: WireControlState },
     Key { node_id: Option<u64>, key: String, code: String, is_down: bool, modifiers: u32 },
+    Ime { node_id: u64, phase: u8, text: String },
     Focus(Option<u64>),
+    Hover { node_id: u64, is_hovering: bool },
     CustomEvent { node_id: u64, name: String, detail_json: Option<String> },
+    AttributeMutation {
+        node_id: u64,
+        name: String,
+        value: Option<String>,
+        event_name: String,
+        detail_json: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,6 +501,10 @@ impl WireWriter {
 
     pub fn write_bool(&mut self, v: bool) {
         self.write_u8(u8::from(v));
+    }
+
+    pub fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
     pub fn write_u32(&mut self, v: u32) {
@@ -715,14 +757,33 @@ impl WireWriter {
                 self.write_bool(*is_down);
                 self.write_u32(*modifiers);
             }
+            WireInputEvent::Ime { node_id, phase, text } => {
+                self.write_u8(3);
+                self.write_u64(*node_id);
+                self.write_u8(*phase);
+                self.write_str(text);
+            }
             WireInputEvent::Focus(id) => {
                 self.write_u8(4);
                 self.write_opt_u64(*id);
+            }
+            WireInputEvent::Hover { node_id, is_hovering } => {
+                self.write_u8(5);
+                self.write_u64(*node_id);
+                self.write_bool(*is_hovering);
             }
             WireInputEvent::CustomEvent { node_id, name, detail_json } => {
                 self.write_u8(6);
                 self.write_u64(*node_id);
                 self.write_str(name);
+                self.write_opt_str(detail_json.as_deref());
+            }
+            WireInputEvent::AttributeMutation { node_id, name, value, event_name, detail_json } => {
+                self.write_u8(7);
+                self.write_u64(*node_id);
+                self.write_str(name);
+                self.write_opt_str(value.as_deref());
+                self.write_str(event_name);
                 self.write_opt_str(detail_json.as_deref());
             }
         }
@@ -747,6 +808,81 @@ impl WireWriter {
         self.write_str(&fail.message);
         self.write_opt_i32(fail.status_code);
         self.write_bool(fail.is_offline);
+    }
+
+    pub fn write_connection_state(&mut self, tab_id: u64, state: &FyreConnectionState) {
+        match state {
+            FyreConnectionState::Launch => self.write_u8(0),
+            FyreConnectionState::Connecting => self.write_u8(1),
+            FyreConnectionState::Connected => self.write_u8(2),
+            FyreConnectionState::Disconnected { reason } => {
+                self.write_u8(3);
+                self.write_opt_str(reason.as_deref());
+            }
+            FyreConnectionState::Error { status_code, message, failed_url } => {
+                self.write_u8(4);
+                self.write_navigation_failure(&WireNavigationFailure {
+                    tab_id,
+                    url: failed_url.clone().unwrap_or_default(),
+                    message: message.clone(),
+                    status_code: status_code.map(i32::from),
+                    is_offline: false,
+                });
+            }
+        }
+    }
+
+    pub fn write_user_preferences(&mut self, prefs: &FyreUserPreferences) {
+        self.write_u8(match prefs.color_scheme {
+            FyreColorScheme::Light => 0,
+            FyreColorScheme::Dark => 1,
+        });
+        self.write_bool(prefs.reduced_motion);
+        self.write_bool(prefs.high_contrast);
+    }
+
+    pub fn write_reachability(&mut self, r: &FyreReachabilityState) {
+        self.write_bool(r.is_connected);
+        self.write_bool(r.is_expensive);
+        self.write_bool(r.is_constrained);
+        self.write_str(&r.interface_kind);
+    }
+
+    pub fn write_element_definition_spec(&mut self, spec: &FyreElementDefinitionSpec) {
+        self.write_str(&spec.tag_name);
+        self.write_str_list(&spec.observed_attributes);
+        self.write_bool(spec.form_associated);
+        self.write_u8(spec.control_state_schema as u8);
+        self.write_str(&spec.default_aria_role);
+        self.write_str_list(&spec.template_slots);
+        self.write_bool(spec.context_specific_modifiers);
+        self.write_str_list(&spec.js_properties);
+        self.write_str_list(&spec.js_methods);
+        self.write_str_list(&spec.dispatched_events);
+    }
+
+    /// Writes a framed `FYRE_WIRE_V1` `DialectManifest` (leading `u32 0x46595201`).
+    pub fn write_dialect_manifest(&mut self, m: &FyreDialectManifest) {
+        self.write_u32(WIRE_MAGIC);
+        self.write_str(&m.dialect);
+        self.write_str(&m.content_type);
+        self.write_str(&m.vss_media_type);
+        self.write_len(m.elements.len());
+        for el in &m.elements {
+            self.write_element_definition_spec(el);
+        }
+        self.write_str_list(&m.modifiers);
+        self.write_str_list(&m.native_functions);
+        self.write_str_list(&m.capability_ids);
+    }
+
+    /// Writes an unframed `DevToolsOptions` payload.
+    pub fn write_devtools_options(&mut self, opts: &FyreDevToolsOptions) {
+        self.write_bool(opts.enabled);
+        self.write_str(&opts.host);
+        self.write_u16(opts.port);
+        self.write_bool(opts.enable_mcp);
+        self.write_u16(opts.mcp_port);
     }
 
     pub fn write_vss_resolve_request(&mut self, req: &WireVssResolveRequest) {
@@ -1031,8 +1167,8 @@ impl<'a> WireReader<'a> {
         if self.read_u32()? != WIRE_MAGIC {
             return Err(WireError::InvalidMagic);
         }
-        let _tab_id = self.read_u64()?;
-        let _sequence = self.read_u64()?;
+        let tab_id = self.read_u64()?;
+        let sequence = self.read_u64()?;
         let _timestamp_ns = self.read_u64()?;
         let style_table = self.read_str_list()?;
         let n = self.read_count()?;
@@ -1040,18 +1176,18 @@ impl<'a> WireReader<'a> {
         for _ in 0..n {
             ops.push(self.read_render_op()?);
         }
-        Ok(WireRenderCommit { style_table, ops })
+        Ok(WireRenderCommit { tab_id, sequence, style_table, ops })
     }
 
     pub fn read_navigation_event(&mut self) -> Result<WireNavigationEvent, WireError> {
         let tab_id = self.read_u64()?;
-        let _kind = self.read_u8()?;
+        let kind = FyreNavigationKind::from_u8(self.read_u8()?);
         let url = self.read_str()?;
         let title = self.read_opt_str()?;
         let entry_index = self.read_i32()?;
-        let _entry_key = self.read_str()?;
-        let _hint = self.read_u8()?;
-        Ok(WireNavigationEvent { tab_id, url, title, entry_index })
+        let entry_key = self.read_str()?;
+        let presentation_hint = FyrePresentationHint::from_u8(self.read_u8()?);
+        Ok(WireNavigationEvent { tab_id, kind, url, title, entry_index, entry_key, presentation_hint })
     }
 
     pub fn read_navigation_failure(&mut self) -> Result<WireNavigationFailure, WireError> {
@@ -1061,6 +1197,102 @@ impl<'a> WireReader<'a> {
             message: self.read_str()?,
             status_code: self.read_opt_i32()?,
             is_offline: self.read_bool()?,
+        })
+    }
+
+    pub fn read_dialog_request(&mut self) -> Result<WireDialogRequest, WireError> {
+        Ok(WireDialogRequest {
+            id: self.read_u64()?,
+            tab_id: self.read_u64()?,
+            kind: self.read_u8()?,
+            message: self.read_str()?,
+            default_text: self.read_str()?,
+        })
+    }
+
+    pub fn read_connection_state(&mut self) -> Result<FyreConnectionState, WireError> {
+        match self.read_u8()? {
+            0 => Ok(FyreConnectionState::Launch),
+            1 => Ok(FyreConnectionState::Connecting),
+            2 => Ok(FyreConnectionState::Connected),
+            3 => Ok(FyreConnectionState::Disconnected { reason: self.read_opt_str()? }),
+            4 => {
+                let fail = self.read_navigation_failure()?;
+                Ok(FyreConnectionState::Error {
+                    status_code: fail.status_code.and_then(|c| u16::try_from(c).ok()),
+                    message: fail.message,
+                    failed_url: (!fail.url.is_empty()).then_some(fail.url),
+                })
+            }
+            _ => Err(WireError::InvalidTag),
+        }
+    }
+
+    pub fn read_console_event(&mut self) -> Result<FyreConsoleMessage, WireError> {
+        let level = FyreConsoleLevel::from_u8(self.read_u8()?);
+        let message = self.read_str()?;
+        Ok(FyreConsoleMessage { level, message })
+    }
+
+    pub fn read_element_definition_spec(&mut self) -> Result<FyreElementDefinitionSpec, WireError> {
+        let tag_name = self.read_str()?;
+        let observed_attributes = self.read_str_list()?;
+        let form_associated = self.read_bool()?;
+        let control_state_schema =
+            FyreControlStateSchema::from_u8(self.read_u8()?).ok_or(WireError::InvalidTag)?;
+        let default_aria_role = self.read_str()?;
+        let template_slots = self.read_str_list()?;
+        let context_specific_modifiers = self.read_bool()?;
+        let js_properties = self.read_str_list()?;
+        let js_methods = self.read_str_list()?;
+        let dispatched_events = self.read_str_list()?;
+        Ok(FyreElementDefinitionSpec {
+            tag_name,
+            observed_attributes,
+            form_associated,
+            control_state_schema,
+            default_aria_role,
+            template_slots,
+            context_specific_modifiers,
+            js_properties,
+            js_methods,
+            dispatched_events,
+        })
+    }
+
+    pub fn read_dialect_manifest(&mut self) -> Result<FyreDialectManifest, WireError> {
+        if self.read_u32()? != WIRE_MAGIC {
+            return Err(WireError::InvalidMagic);
+        }
+        let dialect = self.read_str()?;
+        let content_type = self.read_str()?;
+        let vss_media_type = self.read_str()?;
+        let elem_count = self.read_count()?;
+        let mut elements = Vec::with_capacity(elem_count.min(4096));
+        for _ in 0..elem_count {
+            elements.push(self.read_element_definition_spec()?);
+        }
+        let modifiers = self.read_str_list()?;
+        let native_functions = self.read_str_list()?;
+        let capability_ids = self.read_str_list()?;
+        Ok(FyreDialectManifest {
+            dialect,
+            content_type,
+            vss_media_type,
+            elements,
+            modifiers,
+            native_functions,
+            capability_ids,
+        })
+    }
+
+    pub fn read_devtools_info(&mut self) -> Result<FyreDevToolsInfo, WireError> {
+        Ok(FyreDevToolsInfo {
+            active: self.read_bool()?,
+            inspector_url: self.read_str()?,
+            frontend_url: self.read_str()?,
+            mcp_url: self.read_str()?,
+            port: self.read_u16()?,
         })
     }
 

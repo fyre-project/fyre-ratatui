@@ -629,26 +629,50 @@ pub fn infer_control_state(
                 .or_else(|| attributes.get("text"))
                 .cloned()
                 .unwrap_or_default();
-            Some(FyreControlState::Text(val))
+            let sel_start = attributes
+                .get("selectionStart")
+                .or_else(|| attributes.get("selection-start"))
+                .and_then(|v| v.trim().parse::<i32>().ok());
+            let sel_end = attributes
+                .get("selectionEnd")
+                .or_else(|| attributes.get("selection-end"))
+                .and_then(|v| v.trim().parse::<i32>().ok());
+            Some(FyreControlState::text_with_selection(val, sel_start, sel_end))
         }
         "Checkbox" | "Switch" | "Toggle" | "RadioButton" => {
             let checked = attributes
                 .get("checked")
                 .or_else(|| attributes.get("selected"))
                 .or_else(|| attributes.get("isOn"))
+                .or_else(|| attributes.get("aria-checked"))
                 .map(|v| parse_bool_attr(v))
                 .unwrap_or(false);
             Some(FyreControlState::Bool(checked))
         }
-        "Slider" | "Gauge" | "LineGauge" | "Stepper" | "ProgressBar" => {
+        "Slider" | "Gauge" | "LineGauge" | "Stepper" | "ProgressBar" | "ProgressView" => {
             let value = attributes
                 .get("value")
                 .or_else(|| attributes.get("ratio"))
                 .or_else(|| attributes.get("percent"))
+                .or_else(|| attributes.get("aria-valuenow"))
                 .and_then(|v| v.trim().parse::<f64>().ok())
                 .filter(|v| v.is_finite())
                 .unwrap_or(0.0);
-            Some(FyreControlState::Number(value))
+            let min = attributes
+                .get("min")
+                .or_else(|| attributes.get("aria-valuemin"))
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite());
+            let max = attributes
+                .get("max")
+                .or_else(|| attributes.get("aria-valuemax"))
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite());
+            let step = attributes
+                .get("step")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0);
+            Some(FyreControlState::number_with_bounds(value, min, max, step))
         }
         "Tabs" | "Select" | "RadioGroup" => {
             let sel = attributes

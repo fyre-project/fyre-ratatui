@@ -60,7 +60,7 @@ typedef struct {
 /* Free any owned byte buffer returned by crane_mock_* functions. Safe on {NULL, 0}. */
 void crane_bytes_free(crane_owned_bytes_t bytes);
 
-/* Returns static version string (e.g. "0.1.0"). */
+/* Returns static version string (e.g. "0.2.0"). */
 const char *crane_mock_version(void);
 
 /* ---- Stateless VML 2.0, VSS 1.0, RFC 9110 Accept & Wire Helpers ------- */
@@ -182,7 +182,8 @@ typedef enum {
     CRANE_WIRE_KIND_RENDER_COMMIT = 2,
     CRANE_WIRE_KIND_INPUT_EVENT = 3,
     CRANE_WIRE_KIND_NAVIGATION_EVENT = 4,
-    CRANE_WIRE_KIND_CLIENT_PROFILE = 5
+    CRANE_WIRE_KIND_CLIENT_PROFILE = 5,
+    CRANE_WIRE_KIND_DIALECT_MANIFEST = 6
 } crane_wire_kind;
 
 crane_mock_status crane_wire_to_json(
@@ -293,6 +294,23 @@ typedef void (*crane_input_hook_fn)(void *ctx, crane_tab_id tab_id, crane_bytes_
 typedef void (*crane_dialog_hook_fn)(void *ctx, uint64_t request_id, crane_bytes_t dialog_response_wire);
 typedef void (*crane_profile_hook_fn)(void *ctx, crane_bytes_t profile_wire);
 
+/* JS->Native Capability & Native Function invocation hooks.
+ * Return owned UTF-8 JSON bytes allocated via `crane_alloc_bytes` (or empty `{NULL, 0}`). */
+typedef crane_owned_bytes_t (*crane_capability_invoke_fn)(
+    void *ctx,
+    crane_bytes_t capability_id,
+    crane_bytes_t method,
+    crane_bytes_t payload_json
+);
+
+typedef crane_owned_bytes_t (*crane_native_function_fn)(
+    void *ctx,
+    crane_tab_id tab_id,
+    crane_node_id node_id,
+    crane_bytes_t function_name,
+    crane_bytes_t argument_json
+);
+
 typedef struct {
     uint32_t struct_size;
     uint32_t mode;                  /* crane_host_mode */
@@ -378,6 +396,38 @@ void crane_mock_host_set_profile_hook(
     crane_destroy_ctx_fn destroy_ctx
 );
 
+/* JS->Native Capability & Native Function Invocation Hooks */
+void crane_mock_host_set_capability_hook(
+    crane_mock_host_t *host,
+    crane_capability_invoke_fn hook,
+    void *ctx,
+    crane_destroy_ctx_fn destroy_ctx
+);
+
+crane_mock_status crane_mock_host_invoke_capability(
+    crane_mock_host_t *host,
+    crane_bytes_t capability_id,
+    crane_bytes_t method,
+    crane_bytes_t payload_json,
+    crane_owned_bytes_t *out_result_json
+);
+
+void crane_mock_host_set_native_function_hook(
+    crane_mock_host_t *host,
+    crane_native_function_fn hook,
+    void *ctx,
+    crane_destroy_ctx_fn destroy_ctx
+);
+
+crane_mock_status crane_mock_host_invoke_native_function(
+    crane_mock_host_t *host,
+    crane_tab_id tab_id,
+    crane_node_id node_id,
+    crane_bytes_t function_name,
+    crane_bytes_t argument_json,
+    crane_owned_bytes_t *out_result_json
+);
+
 /* Tabs & Navigation */
 crane_mock_status crane_mock_host_create_tab(
     crane_mock_host_t *host,
@@ -447,6 +497,20 @@ void crane_mock_host_set_dialect_capabilities(
     void *probe_ctx,
     crane_destroy_ctx_fn destroy_ctx
 );
+
+/* Boot-Time / Dynamic Dialect & Custom Element Manifest Registration (`FYRE_WIRE_V1`) */
+crane_mock_status crane_mock_host_register_dialect_manifest(
+    crane_mock_host_t *host,
+    crane_bytes_t manifest_wire
+);
+
+/* Mock DevTools & MCP Lifecycle (`FYRE_WIRE_V1` DevToolsOptions / DevToolsInfo) */
+crane_mock_status crane_mock_host_start_devtools(
+    crane_mock_host_t *host,
+    crane_bytes_t options_wire,
+    crane_owned_bytes_t *out_info_wire
+);
+void crane_mock_host_stop_devtools(crane_mock_host_t *host);
 void crane_mock_host_set_simulated_offline(crane_mock_host_t *host, bool offline);
 bool crane_mock_host_is_simulated_offline(crane_mock_host_t *host);
 void crane_mock_host_set_network_reachability(crane_mock_host_t *host, crane_bytes_t reachability_wire);
@@ -474,7 +538,9 @@ typedef enum {
     CRANE_QUERY_RECORDED_REACHABILITY = 10, /* ReachabilityState[] */
     CRANE_QUERY_RECORDED_PREFS = 11,    /* UserPreferences[] */
     CRANE_QUERY_RECORDED_MEMORY = 12,   /* u8[] memory pressure levels */
-    CRANE_QUERY_CAPABILITY_IDS = 13     /* str[] registered capability IDs */
+    CRANE_QUERY_CAPABILITY_IDS = 13,    /* str[] registered capability IDs */
+    CRANE_QUERY_DIALECT_MANIFEST = 14,  /* FYRE_WIRE_V1 DialectManifest */
+    CRANE_QUERY_DEVTOOLS_INFO = 15      /* FYRE_WIRE_V1 DevToolsInfo */
 } crane_query_kind;
 
 crane_mock_status crane_mock_host_query(

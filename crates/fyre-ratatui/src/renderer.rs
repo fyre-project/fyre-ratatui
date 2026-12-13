@@ -18,14 +18,16 @@ use ratatui::widgets::{
 use fyre_bridge::{
     FyreColorDepth, FyreColorScheme, FyreControlState, FyreDiagnostic, FyreDialogKind,
     FyreInteractionStates, FyreLifecyclePresentation, FyreLifecycleTemplateTier, FyreNodeId,
-    FyreNodeKind, vml_parser,
+    FyreNodeKind, FyreRect, FyreScrollMetrics, FyreSubtreeNode, FyreViewportMetrics, diag_codes,
+    vml_parser,
 };
 
 use crate::engine::FyreTabSession;
-use crate::store::{FyreStore, StoredNode};
+use crate::media::{CachedImageEntry, render_image_alt_fallback, resolve_system_icon};
+use crate::registry::SafeAttributes;
+use crate::store::{FyreAriaAttributes, FyreStore, StoredNode};
 use crate::style::{
     RatatuiBorderSpec, RatatuiPadding, RatatuiResolvedStyle, RatatuiSize, adapt_color, parse_color,
-    resolve_node_style,
 };
 
 /// ASCII fallback border set used when `client_profile.unicode == false`.
@@ -67,9 +69,12 @@ const KNOWN_TAGS: &[&str] = &[
     "Markdown",
     "Badge",
     "Tag",
+    "StatusBadge",
     "Code",
     "Heading",
     "Label",
+    "AsyncImage",
+    "Image",
     "Button",
     "TextInput",
     "Input",
@@ -91,6 +96,8 @@ const KNOWN_TAGS: &[&str] = &[
     "Cell",
     "Gauge",
     "LineGauge",
+    "ProgressBar",
+    "ProgressView",
     "Sparkline",
     "BarChart",
     "Bar",
@@ -105,6 +112,8 @@ const KNOWN_TAGS: &[&str] = &[
     "AnimatedCounter",
     "Modal",
     "Popup",
+    "Sheet",
+    "FullScreenCover",
     "Clear",
 ];
 
@@ -115,6 +124,12 @@ pub struct RenderContext {
     pub focus_order: Vec<FyreNodeId>,
     /// Clickable screen-space bounding boxes paired with their target [`FyreNodeId`].
     pub hit_rects: Vec<(Rect, FyreNodeId)>,
+    /// Screen-space bounding boxes for every rendered DOM element (synced into `GeometrySnapshot`).
+    pub node_rects: Vec<(Rect, FyreNodeId)>,
+    /// WAI-ARIA metadata captured from rendered elements in this frame.
+    pub aria_nodes: Vec<(FyreNodeId, FyreAriaAttributes)>,
+    /// WAI-ARIA `aria-live` (`polite`/`assertive`) announcements collected during this frame.
+    pub aria_live_announcements: Vec<String>,
     /// Clickable local action buttons inside an active VML §5 lifecycle overlay (`retry`, `reload`, `back`).
     pub lifecycle_actions: Vec<(Rect, String)>,
     /// Screen-space hit rect for an active native dialog's OK/Submit button.
@@ -138,12 +153,25 @@ impl RenderContext {
     pub fn clear(&mut self) {
         self.focus_order.clear();
         self.hit_rects.clear();
+        self.node_rects.clear();
+        self.aria_nodes.clear();
+        self.aria_live_announcements.clear();
         self.lifecycle_actions.clear();
         self.dialog_ok_rect = None;
         self.dialog_cancel_rect = None;
         self.max_scroll = 0;
         self.content_height = 0;
         self.diagnostics.clear();
+    }
+
+    /// Returns the most recently rendered screen-space [`Rect`] for `node_id`, if any.
+    #[must_use]
+    pub fn node_rect(&self, node_id: FyreNodeId) -> Option<Rect> {
+        self.node_rects
+            .iter()
+            .rev()
+            .find(|&&(_, id)| id == node_id)
+            .map(|&(rect, _)| rect)
     }
 
     /// Returns the topmost interactive [`FyreNodeId`] whose bounding box contains `(col, row)`.
@@ -309,10 +337,13 @@ pub fn render_session_to_buffer(
         }
     }
 
+    let store = session.render_store();
     let mut deferred_modals = Vec::new();
+    let mut deferred_sheets = Vec::new();
+    let mut deferred_covers = Vec::new();
 
-    if let Some(root_id) = session.store.root_id() {
-        let content_height = measure_node_height(&session.store, root_id, area.width, session)
+    if let Some(root_id) = store.root_id() {
+        let content_height = measure_node_height(store, root_id, area.width, session)
             .clamp(1, 512);
         ctx.content_height = content_height;
         ctx.max_scroll = content_height.saturating_sub(area.height);
@@ -320,11 +351,13 @@ pub fn render_session_to_buffer(
 
         if content_height <= area.height && ctx.scroll_offset == 0 {
             let mut pass = RenderPass {
-                store: &session.store,
+                store,
                 session,
                 palette,
                 ctx,
                 deferred_modals: &mut deferred_modals,
+                deferred_sheets: &mut deferred_sheets,
+                deferred_covers: &mut deferred_covers,
             };
             pass.render_node(root_id, area, buf);
         } else {
@@ -353,11 +386,13 @@ pub fn render_session_to_buffer(
             };
             {
                 let mut pass = RenderPass {
-                    store: &session.store,
+                    store,
                     session,
                     palette,
                     ctx: &mut local_ctx,
                     deferred_modals: &mut deferred_modals,
+                    deferred_sheets: &mut deferred_sheets,
+                    deferred_covers: &mut deferred_covers,
                 };
                 pass.render_node(root_id, virtual_rect, &mut virtual_buf);
             }
@@ -390,27 +425,25 @@ pub fn render_session_to_buffer(
                 );
             }
 
-            // Translate virtual hit rects into screen coordinates.
+            // Translate virtual hit rects and node rects into screen coordinates.
             ctx.focus_order = local_ctx.focus_order;
             ctx.diagnostics = local_ctx.diagnostics;
+            ctx.aria_nodes = local_ctx.aria_nodes;
+            ctx.aria_live_announcements = local_ctx.aria_live_announcements;
             let view_top = scroll;
             let view_bottom = scroll.saturating_add(area.height);
             for (rect, id) in local_ctx.hit_rects {
-                let r_top = rect.y;
-                let r_bottom = rect.y.saturating_add(rect.height);
-                if r_bottom <= view_top || r_top >= view_bottom {
-                    continue;
-                }
-                let clipped_top = r_top.max(view_top);
-                let clipped_bottom = r_bottom.min(view_bottom);
-                let screen_rect = Rect::new(
-                    area.x.saturating_add(rect.x),
-                    area.y.saturating_add(clipped_top - view_top),
-                    rect.width.min(content_w.saturating_sub(rect.x)),
-                    clipped_bottom.saturating_sub(clipped_top),
-                );
-                if screen_rect.width > 0 && screen_rect.height > 0 {
+                if let Some(screen_rect) =
+                    translate_virtual_rect(rect, area, content_w, view_top, view_bottom)
+                {
                     ctx.hit_rects.push((screen_rect, id));
+                }
+            }
+            for (rect, id) in local_ctx.node_rects {
+                if let Some(screen_rect) =
+                    translate_virtual_rect(rect, area, content_w, view_top, view_bottom)
+                {
+                    ctx.node_rects.push((screen_rect, id));
                 }
             }
         }
@@ -424,25 +457,138 @@ pub fn render_session_to_buffer(
         empty.render(Rect::new(area.x, y, area.width, 1), buf);
     }
 
-    // 1. Deferred <Modal> / <Popup> overlays (always centered on top of viewport).
-    for modal_id in deferred_modals {
-        render_modal_overlay(&session.store, modal_id, area, buf, session, palette, ctx);
+    // 1. Deferred <Sheet> presentations (bottom/floating sheet leaving parent header visible).
+    for sheet_id in deferred_sheets {
+        render_sheet_overlay(store, sheet_id, area, buf, session, palette, ctx);
+    }
+    if let Some(ref sheet_subtree) = session.active_sheet {
+        render_subtree_presentation(sheet_subtree, false, area, buf, session, palette, ctx);
     }
 
-    // 2. VML §5 4-tier Lifecycle Overlay (when presentation is Overlay or Automatic with live root).
+    // 2. Deferred <FullScreenCover> presentations (full-bleed cover clearing entire viewport).
+    for cover_id in deferred_covers {
+        render_fullscreen_cover_overlay(store, cover_id, area, buf, session, palette, ctx);
+    }
+    if let Some(ref cover_subtree) = session.active_fullscreen_cover {
+        render_subtree_presentation(cover_subtree, true, area, buf, session, palette, ctx);
+    }
+
+    // 3. Deferred <Modal> / <Popup> overlays (centered on top of viewport).
+    for modal_id in deferred_modals {
+        render_modal_overlay(store, modal_id, area, buf, session, palette, ctx);
+    }
+
+    // 4. VML §5 4-tier Lifecycle Overlay (when presentation is Overlay or Automatic with live root).
     if let Some((ref tpl, tier)) = session.active_lifecycle {
         let show_overlay = matches!(
             tpl.presentation,
             FyreLifecyclePresentation::Overlay | FyreLifecyclePresentation::Automatic
-        ) && session.store.root_id().is_some();
+        ) && store.root_id().is_some();
         if show_overlay {
             render_lifecycle_overlay(tpl, tier, area, buf, session, palette, ctx);
         }
     }
 
-    // 3. Native Modal Dialog overlay (Alert / Confirm / Prompt) — highest z-order.
+    // 5. Native Modal Dialog overlay (Alert / Confirm / Prompt) — highest app z-order.
     if let Some(ref dialog) = session.active_dialog {
         render_dialog_overlay(dialog, area, buf, session, palette, ctx);
+    }
+
+    // 6. Sync live rendered geometry, renderedText, scroll metrics, and viewport into Zig GeometrySnapshot.
+    sync_geometry_snapshot(session, store, area, ctx);
+
+    // 7. DevTools TUI NodeHighlightOverlay (renders above everything when inspecting a node).
+    if let Some(target_id) = session.highlighted_node {
+        let rect = ctx.node_rect(target_id).or_else(|| {
+            session.geometry.layout_box(target_id).map(|r| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Rect::new(
+                    r.x.max(0.0) as u16,
+                    r.y.max(0.0) as u16,
+                    r.width.max(1.0) as u16,
+                    r.height.max(1.0) as u16,
+                )
+            })
+        });
+        if let Some(target_rect) = rect {
+            render_node_highlight_overlay(store, target_id, target_rect, area, buf, palette);
+        }
+    }
+}
+
+fn translate_virtual_rect(
+    rect: Rect,
+    area: Rect,
+    content_w: u16,
+    view_top: u16,
+    view_bottom: u16,
+) -> Option<Rect> {
+    let r_top = rect.y;
+    let r_bottom = rect.y.saturating_add(rect.height);
+    if r_bottom <= view_top || r_top >= view_bottom {
+        return None;
+    }
+    let clipped_top = r_top.max(view_top);
+    let clipped_bottom = r_bottom.min(view_bottom);
+    let screen_rect = Rect::new(
+        area.x.saturating_add(rect.x),
+        area.y.saturating_add(clipped_top - view_top),
+        rect.width.min(content_w.saturating_sub(rect.x)),
+        clipped_bottom.saturating_sub(clipped_top),
+    );
+    (screen_rect.width > 0 && screen_rect.height > 0).then_some(screen_rect)
+}
+
+fn sync_geometry_snapshot(
+    session: &FyreTabSession,
+    store: &FyreStore,
+    area: Rect,
+    ctx: &RenderContext,
+) {
+    session.geometry.reset();
+    session.geometry.update_viewport(FyreViewportMetrics {
+        width: f64::from(area.width),
+        height: f64::from(area.height),
+        scale_factor: 1.0,
+        refresh_rate_hz: 60.0,
+    });
+    let root_id = store.root_id();
+    for (z_idx, &(rect, nid)) in ctx.node_rects.iter().enumerate() {
+        let frame = FyreRect {
+            x: f64::from(rect.x),
+            y: f64::from(rect.y),
+            width: f64::from(rect.width),
+            height: f64::from(rect.height),
+        };
+        let (is_scrollable, text_owned) = if let Some(node) = store.node(nid) {
+            let scrollable = Some(nid) == root_id || node.tag == "ScrollView";
+            let txt = store.text_content(nid);
+            let trimmed = txt.trim();
+            let chosen = if !trimmed.is_empty() {
+                Some(trimmed.to_owned())
+            } else {
+                node.attr("label")
+                    .or_else(|| node.attr("aria-label"))
+                    .or_else(|| node.attr("alt"))
+                    .or_else(|| node.attr("value"))
+                    .map(str::to_owned)
+            };
+            (scrollable, chosen)
+        } else {
+            (false, None)
+        };
+        let scroll = is_scrollable.then_some(FyreScrollMetrics {
+            offset_x: 0.0,
+            offset_y: f64::from(ctx.scroll_offset),
+            content_width: f64::from(area.width),
+            content_height: f64::from(ctx.content_height.max(area.height)),
+            viewport_width: f64::from(area.width),
+            viewport_height: f64::from(area.height),
+        });
+        let z_order = i64::try_from(z_idx).unwrap_or(i64::MAX);
+        session
+            .geometry
+            .update_node(nid, frame, true, z_order, scroll, text_owned.as_deref());
     }
 }
 
@@ -452,6 +598,8 @@ struct RenderPass<'a> {
     palette: ThemePalette,
     ctx: &'a mut RenderContext,
     deferred_modals: &'a mut Vec<FyreNodeId>,
+    deferred_sheets: &'a mut Vec<FyreNodeId>,
+    deferred_covers: &'a mut Vec<FyreNodeId>,
 }
 
 impl RenderPass<'_> {
@@ -462,7 +610,21 @@ impl RenderPass<'_> {
                 .contains(FyreInteractionStates::FOCUS)
     }
 
+    fn is_hovered(&self, node: &StoredNode) -> bool {
+        self.session.hovered_node == Some(node.id)
+            || node
+                .interaction_states
+                .contains(FyreInteractionStates::HOVER)
+    }
+
     fn register_interactive(&mut self, node_id: FyreNodeId, rect: Rect) {
+        if self
+            .store
+            .node(node_id)
+            .is_some_and(|n| n.is_disabled() || n.is_aria_hidden())
+        {
+            return;
+        }
         if !self.ctx.focus_order.contains(&node_id) {
             self.ctx.focus_order.push(node_id);
         }
@@ -497,7 +659,39 @@ impl RenderPass<'_> {
             FyreNodeKind::Element => {}
         }
 
-        let style = resolve_node_style(&node, &mut self.ctx.diagnostics);
+        self.ctx.node_rects.push((area, node.id));
+
+        // Capture WAI-ARIA metadata and live-region announcements.
+        let aria = node.aria_attributes();
+        if aria.role.is_some()
+            || aria.label.is_some()
+            || aria.hidden
+            || aria.disabled
+            || aria.live.is_some()
+            || aria.checked.is_some()
+            || aria.expanded.is_some()
+            || aria.selected.is_some()
+            || aria.value_now.is_some()
+            || aria.value_text.is_some()
+        {
+            if matches!(aria.live.as_deref(), Some("polite" | "assertive")) {
+                let announcement = aria
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
+                if !announcement.is_empty()
+                    && !self.ctx.aria_live_announcements.contains(&announcement)
+                {
+                    self.ctx.aria_live_announcements.push(announcement);
+                }
+            }
+            self.ctx.aria_nodes.push((node.id, aria));
+        }
+
+        let style = self
+            .session
+            .modifier_registry
+            .resolve_node_style(&node, &mut self.ctx.diagnostics);
 
         match node.tag.as_str() {
             // Layouts & containers
@@ -527,7 +721,7 @@ impl RenderPass<'_> {
                 self.render_block_container(&node, area, buf, &style);
             }
 
-            // Typography
+            // Typography & Media
             "Text" | "Paragraph" | "Heading" | "Label" | "Line" | "Span" => {
                 self.render_text_widget(&node, area, buf, &style);
             }
@@ -537,8 +731,17 @@ impl RenderPass<'_> {
             "Badge" | "Tag" => {
                 self.render_badge(&node, area, buf, &style);
             }
+            "StatusBadge" => {
+                self.render_status_badge(&node, area, buf, &style);
+            }
             "Code" => {
                 self.render_code(&node, area, buf, &style);
+            }
+            "AsyncImage" => {
+                self.render_async_image(&node, area, buf, &style);
+            }
+            "Image" => {
+                self.render_icon_image(&node, area, buf, &style);
             }
 
             // Interactive controls
@@ -573,7 +776,7 @@ impl RenderPass<'_> {
                 self.render_link(&node, area, buf, &style);
             }
 
-            // Data visualization & motion
+            // Data visualization, indicators & motion
             "List" => {
                 self.render_list(&node, area, buf, &style);
             }
@@ -588,6 +791,9 @@ impl RenderPass<'_> {
             }
             "LineGauge" => {
                 self.render_line_gauge(&node, area, buf, &style);
+            }
+            "ProgressBar" | "ProgressView" => {
+                self.render_progress_bar(&node, area, buf, &style);
             }
             "Sparkline" => {
                 self.render_sparkline(&node, area, buf, &style);
@@ -608,7 +814,7 @@ impl RenderPass<'_> {
                 self.render_animated_counter(&node, area, buf, &style);
             }
 
-            // Overlays
+            // Overlays & presentations
             "Modal" | "Popup" => {
                 let open = node
                     .attr("open")
@@ -618,14 +824,42 @@ impl RenderPass<'_> {
                     self.deferred_modals.push(node.id);
                 }
             }
+            "Sheet" => {
+                let open = node
+                    .attr("open")
+                    .map(vml_parser::parse_bool_attr)
+                    .unwrap_or(true);
+                if open {
+                    self.deferred_sheets.push(node.id);
+                }
+            }
+            "FullScreenCover" => {
+                let open = node
+                    .attr("open")
+                    .map(vml_parser::parse_bool_attr)
+                    .unwrap_or(true);
+                if open {
+                    self.deferred_covers.push(node.id);
+                }
+            }
             "Clear" => {
                 Clear.render(area, buf);
             }
             "head" | "Cell" | "Bar" | "CanvasLine" | "CanvasRect" | "CanvasCircle"
             | "CanvasWave" | "CanvasOrbit" => {}
 
-            // Fault-isolated unknown tag fallback
+            // Custom widget registry (panic + Result fault-isolated -> FYRE-VIEW-001) or unknown fallback
             other => {
+                if self.session.element_registry.try_render_custom(
+                    &node,
+                    self.store,
+                    area,
+                    buf,
+                    &style,
+                    &mut self.ctx.diagnostics,
+                ) {
+                    return;
+                }
                 self.record_unknown_tag_diagnostic(&node, other);
                 self.render_unknown_fallback(&node, other, area, buf);
             }
@@ -759,13 +993,16 @@ impl RenderPass<'_> {
                 continue;
             }
             if child.kind == FyreNodeKind::Element
-                && matches!(child.tag.as_str(), "Modal" | "Popup")
+                && matches!(child.tag.as_str(), "Modal" | "Popup" | "Sheet" | "FullScreenCover")
             {
                 constraints.push(Constraint::Length(0));
                 continue;
             }
             let mut dummy_diags = Vec::new();
-            let cstyle = resolve_node_style(child, &mut dummy_diags);
+            let cstyle = self
+                .session
+                .modifier_registry
+                .resolve_node_style(child, &mut dummy_diags);
             if let Some(h) = cstyle.height {
                 constraints.push(h.to_constraint());
             } else {
@@ -781,17 +1018,20 @@ impl RenderPass<'_> {
             .split(inner);
 
         for (&cid, &chunk) in children.iter().zip(chunks.iter()) {
-            // Still visit zero-height Modal/Popup nodes so they queue for centered overlay rendering!
+            // Still visit zero-height Modal/Popup/Sheet/FullScreenCover nodes so they queue overlays!
             if chunk.height == 0 {
-                if let Some(c) = self.store.node(cid)
-                    && matches!(c.tag.as_str(), "Modal" | "Popup")
-                {
+                if let Some(c) = self.store.node(cid) {
                     let open = c
                         .attr("open")
                         .map(vml_parser::parse_bool_attr)
                         .unwrap_or(true);
                     if open {
-                        self.deferred_modals.push(cid);
+                        match c.tag.as_str() {
+                            "Modal" | "Popup" => self.deferred_modals.push(cid),
+                            "Sheet" => self.deferred_sheets.push(cid),
+                            "FullScreenCover" => self.deferred_covers.push(cid),
+                            _ => {}
+                        }
                     }
                 }
                 continue;
@@ -818,7 +1058,7 @@ impl RenderPass<'_> {
             self.store.node(cid).is_some_and(|n| {
                 matches!(
                     n.tag.as_str(),
-                    "Button" | "Badge" | "Tag" | "Link" | "Spinner" | "Spacer"
+                    "Button" | "Badge" | "Tag" | "StatusBadge" | "Image" | "Link" | "Spinner" | "Spacer"
                 )
             })
         });
@@ -833,14 +1073,25 @@ impl RenderPass<'_> {
                 continue;
             }
             let mut dummy = Vec::new();
-            let cstyle = resolve_node_style(child, &mut dummy);
+            let cstyle = self
+                .session
+                .modifier_registry
+                .resolve_node_style(child, &mut dummy);
             if let Some(w) = cstyle.width {
                 constraints.push(w.to_constraint());
             } else if has_inline_controls {
                 let w = measure_inline_width(self.store, cid, &cstyle);
                 if matches!(
                     child.tag.as_str(),
-                    "Button" | "Badge" | "Tag" | "Link" | "Spinner" | "Checkbox" | "Toggle"
+                    "Button"
+                        | "Badge"
+                        | "Tag"
+                        | "StatusBadge"
+                        | "Image"
+                        | "Link"
+                        | "Spinner"
+                        | "Checkbox"
+                        | "Toggle"
                         | "Switch"
                 ) {
                     constraints.push(Constraint::Length(w));
@@ -1086,13 +1337,19 @@ impl RenderPass<'_> {
                     if !current_spans.is_empty() {
                         lines.push(Line::from(std::mem::take(&mut current_spans)));
                     }
-                    let cstyle = resolve_node_style(&child, &mut self.ctx.diagnostics);
+                    let cstyle = self
+                        .session
+                        .modifier_registry
+                        .resolve_node_style(&child, &mut self.ctx.diagnostics);
                     let lstyle = parent_style.patch(cstyle.to_ratatui_style(false, self.palette.depth));
                     let sub_lines = self.build_rich_lines(&child, lstyle);
                     lines.extend(sub_lines);
                 }
                 FyreNodeKind::Element if matches!(child.tag.as_str(), "Span" | "Text") => {
-                    let cstyle = resolve_node_style(&child, &mut self.ctx.diagnostics);
+                    let cstyle = self
+                        .session
+                        .modifier_registry
+                        .resolve_node_style(&child, &mut self.ctx.diagnostics);
                     let sstyle = parent_style.patch(cstyle.to_ratatui_style(false, self.palette.depth));
                     let raw = if let Some(ctx_key) = child.attr("context") {
                         self.session
@@ -1105,7 +1362,10 @@ impl RenderPass<'_> {
                     current_spans.push(Span::styled(formatted, sstyle));
                 }
                 FyreNodeKind::Element if matches!(child.tag.as_str(), "Badge" | "Tag") => {
-                    let cstyle = resolve_node_style(&child, &mut self.ctx.diagnostics);
+                    let cstyle = self
+                        .session
+                        .modifier_registry
+                        .resolve_node_style(&child, &mut self.ctx.diagnostics);
                     let bstyle = self.badge_style(&child, &cstyle);
                     let txt = self.store.text_content(child.id).trim().to_owned();
                     current_spans.push(Span::styled(format!(" {txt} "), bstyle));
@@ -1189,6 +1449,122 @@ impl RenderPass<'_> {
             .render(Rect::new(area.x, area.y, area.width, 1), buf);
     }
 
+    fn render_status_badge(
+        &self,
+        node: &StoredNode,
+        area: Rect,
+        buf: &mut Buffer,
+        style: &RatatuiResolvedStyle,
+    ) {
+        let status = node
+            .attr("status")
+            .or_else(|| node.attr("variant"))
+            .unwrap_or("info")
+            .trim()
+            .to_ascii_lowercase();
+        let label = node
+            .attr("label")
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let text = self.store.text_content(node.id).trim().to_owned();
+                if text.is_empty() { status.to_ascii_uppercase() } else { text }
+            });
+        let (dot_uni, dot_ascii, color) = match status.as_str() {
+            "ok" | "online" | "success" | "healthy" => ("●", "*", self.palette.success),
+            "warn" | "warning" | "degraded" => ("▲", "!", self.palette.warning),
+            "error" | "critical" | "danger" | "failed" => ("✖", "X", self.palette.danger),
+            "offline" | "disconnected" => ("○", "o", self.palette.fg_muted),
+            "syncing" | "loading" | "connecting" => ("◌", "~", self.palette.accent_2),
+            _ => ("◈", "i", self.palette.accent),
+        };
+        let dot = if self.palette.unicode { dot_uni } else { dot_ascii };
+        let fg = style
+            .fg
+            .map(|c| adapt_color(c, self.palette.depth))
+            .unwrap_or(color);
+        let dot_style = if self.palette.depth == FyreColorDepth::Mono {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(fg).add_modifier(Modifier::BOLD)
+        };
+        let pill_bg = style
+            .bg
+            .map(|c| adapt_color(c, self.palette.depth))
+            .unwrap_or(self.palette.bg_elevated);
+        let mut lbl_style = self.palette.text_style().add_modifier(Modifier::BOLD);
+        if pill_bg != Color::Reset && self.palette.depth != FyreColorDepth::Mono {
+            lbl_style = lbl_style.bg(pill_bg);
+        }
+        let line = Line::from(vec![
+            Span::styled(format!(" {dot} "), dot_style.bg(pill_bg)),
+            Span::styled(format!("{label} "), lbl_style),
+        ]);
+        Paragraph::new(line).render(Rect::new(area.x, area.y, area.width, 1), buf);
+    }
+
+    fn render_async_image(
+        &mut self,
+        node: &StoredNode,
+        area: Rect,
+        buf: &mut Buffer,
+        style: &RatatuiResolvedStyle,
+    ) {
+        let inner = self.apply_container_chrome(node, area, buf, style, style.title.is_some());
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let alt = node
+            .attr("alt")
+            .or_else(|| node.attr("aria-label"))
+            .unwrap_or("image");
+        let Some(src) = SafeAttributes::safe_url(node, "src", true, &mut self.ctx.diagnostics) else {
+            render_image_alt_fallback(inner, buf, alt, self.palette.muted_style());
+            return;
+        };
+        match self.session.image_cache.resolve(src) {
+            CachedImageEntry::Ready(bitmap) => {
+                bitmap.render_into(inner, buf, self.palette.depth, self.palette.unicode);
+            }
+            CachedImageEntry::Failed(_) => {
+                render_image_alt_fallback(inner, buf, alt, self.palette.muted_style());
+            }
+        }
+    }
+
+    fn render_icon_image(
+        &self,
+        node: &StoredNode,
+        area: Rect,
+        buf: &mut Buffer,
+        style: &RatatuiResolvedStyle,
+    ) {
+        let system_name = node
+            .attr("systemName")
+            .or_else(|| node.attr("system-name"))
+            .or_else(|| node.attr("name"))
+            .unwrap_or("circle.fill");
+        let glyph = resolve_system_icon(system_name, self.palette.unicode);
+        let label = node
+            .attr("label")
+            .or_else(|| node.attr("aria-label"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
+        let mut icon_style = style.to_ratatui_style(false, self.palette.depth);
+        if icon_style.fg.is_none() && self.palette.accent != Color::Reset {
+            icon_style = icon_style.fg(self.palette.accent);
+        }
+        let line = if label.is_empty() {
+            Line::from(Span::styled(glyph, icon_style))
+        } else {
+            Line::from(vec![
+                Span::styled(glyph, icon_style),
+                Span::raw(" "),
+                Span::styled(label, self.palette.text_style()),
+            ])
+        };
+        Paragraph::new(line).render(Rect::new(area.x, area.y, area.width, 1), buf);
+    }
+
     fn render_code(
         &self,
         node: &StoredNode,
@@ -1223,13 +1599,29 @@ impl RenderPass<'_> {
     ) {
         let disabled = node.is_disabled();
         let focused = !disabled && self.is_focused(node);
-        let label = node
+        let hovered = !disabled && self.is_hovered(node);
+        let aria = node.aria_attributes();
+        let mut label = node
             .attr("label")
             .map(str::to_owned)
             .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
+        if label.is_empty()
+            && let Some(al) = aria.label
+        {
+            label = al;
+        }
+        if let Some(expanded) = aria.expanded {
+            let exp_sym = match (expanded, self.palette.unicode) {
+                (true, true) => "▾ ",
+                (false, true) => "▸ ",
+                (true, false) => "v ",
+                (false, false) => "> ",
+            };
+            label = format!("{exp_sym}{label}");
+        }
 
         let variant = node.attr("variant").unwrap_or("secondary");
-        let btn_style = if disabled {
+        let mut btn_style = if disabled {
             self.palette.muted_style().add_modifier(Modifier::DIM)
         } else if focused {
             if style.focus_fg.is_some() || style.focus_bg.is_some() {
@@ -1273,6 +1665,9 @@ impl RenderPass<'_> {
                     .bg(self.palette.bg_elevated),
             }
         };
+        if hovered && !focused {
+            btn_style = btn_style.add_modifier(Modifier::UNDERLINED);
+        }
 
         let prefix = if focused {
             if self.palette.unicode { "▶ " } else { "> " }
@@ -1316,11 +1711,16 @@ impl RenderPass<'_> {
             self.register_interactive(node.id, area);
         }
 
-        let value = match &node.control_state {
-            Some(FyreControlState::Text(s)) => s.clone(),
-            _ => node.attr("value").unwrap_or("").to_owned(),
-        };
-        let placeholder = node.attr("placeholder").unwrap_or("");
+        let value = node
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::as_text)
+            .map(str::to_owned)
+            .unwrap_or_else(|| node.attr("value").unwrap_or("").to_owned());
+        let placeholder = node
+            .attr("placeholder")
+            .or_else(|| node.attr("aria-label"))
+            .unwrap_or("");
         let is_password = node
             .attr("type")
             .is_some_and(|t| t.eq_ignore_ascii_case("password"))
@@ -1395,16 +1795,28 @@ impl RenderPass<'_> {
     ) {
         let disabled = node.is_disabled();
         let focused = !disabled && self.is_focused(node);
-        let checked = match node.control_state {
-            Some(FyreControlState::Bool(b)) => b,
-            _ => node
-                .interaction_states
-                .contains(FyreInteractionStates::CHECKED)
-                || node.attr("checked").is_some_and(vml_parser::parse_bool_attr),
+        let aria = node.aria_attributes();
+        let checked = if node.attr("checked").is_none()
+            && node.attr("isOn").is_none()
+            && matches!(node.control_state, None | Some(FyreControlState::Bool(false)))
+            && let Some(aria_chk) = aria.checked
+        {
+            aria_chk
+        } else {
+            node.control_state
+                .as_ref()
+                .and_then(FyreControlState::as_bool)
+                .or(aria.checked)
+                .unwrap_or_else(|| {
+                    node.interaction_states
+                        .contains(FyreInteractionStates::CHECKED)
+                        || node.attr("checked").is_some_and(vml_parser::parse_bool_attr)
+                })
         };
         let label = node
             .attr("label")
             .map(str::to_owned)
+            .or(aria.label)
             .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
 
         let is_toggle = matches!(node.tag.as_str(), "Toggle" | "Switch");
@@ -1471,17 +1883,23 @@ impl RenderPass<'_> {
     ) {
         let disabled = node.is_disabled();
         let focused = !disabled && self.is_focused(node);
-        let selected = node
-            .attr("selected")
-            .or_else(|| node.attr("checked"))
-            .is_some_and(vml_parser::parse_bool_attr)
-            || node
-                .interaction_states
-                .contains(FyreInteractionStates::CHECKED);
+        let aria = node.aria_attributes();
+        let selected = aria
+            .selected
+            .or(aria.checked)
+            .unwrap_or_else(|| {
+                node.attr("selected")
+                    .or_else(|| node.attr("checked"))
+                    .is_some_and(vml_parser::parse_bool_attr)
+                    || node
+                        .interaction_states
+                        .contains(FyreInteractionStates::CHECKED)
+            });
 
         let label = node
             .attr("label")
             .map(str::to_owned)
+            .or(aria.label)
             .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
         let glyph = match (selected, self.palette.unicode) {
             (true, true) => "(●)",
@@ -1532,27 +1950,41 @@ impl RenderPass<'_> {
     ) {
         let disabled = node.is_disabled();
         let focused = !disabled && self.is_focused(node);
+        let aria = node.aria_attributes();
         let min = node
-            .attr("min")
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::min)
+            .or(aria.value_min)
+            .unwrap_or_else(|| {
+                SafeAttributes::finite_f64(node, "min", 0.0, &mut self.ctx.diagnostics)
+            });
         let max = node
-            .attr("max")
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(100.0);
-        let value = match node.control_state {
-            Some(FyreControlState::Number(n)) => n,
-            _ => node
-                .attr("value")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(min),
-        };
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::max)
+            .or(aria.value_max)
+            .unwrap_or_else(|| {
+                SafeAttributes::finite_f64(node, "max", 100.0, &mut self.ctx.diagnostics)
+            });
+        let raw_value = node
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::as_number)
+            .or(aria.value_now)
+            .unwrap_or_else(|| {
+                SafeAttributes::finite_f64(node, "value", min, &mut self.ctx.diagnostics)
+            });
+        let value = self.session.smoothed_value(node.id, raw_value);
         let ratio = if (max - min).abs() > f64::EPSILON {
             ((value - min) / (max - min)).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let label = node.attr("label").unwrap_or("Slider");
+        let label = node
+            .attr("label")
+            .or(aria.label.as_deref())
+            .unwrap_or("Slider");
         let track_len: usize = 16;
         #[allow(
             clippy::cast_possible_truncation,
@@ -1609,13 +2041,13 @@ impl RenderPass<'_> {
     ) {
         let disabled = node.is_disabled();
         let focused = !disabled && self.is_focused(node);
-        let value = match node.control_state {
-            Some(FyreControlState::Number(n)) => n,
-            _ => node
-                .attr("value")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(1.0),
-        };
+        let value = node
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::as_number)
+            .unwrap_or_else(|| {
+                SafeAttributes::finite_f64(node, "value", 1.0, &mut self.ctx.diagnostics)
+            });
         let label = node.attr("label").unwrap_or("Stepper");
         let hit_rect = Rect::new(area.x, area.y, area.width, 1);
         if !disabled {
@@ -1736,15 +2168,21 @@ impl RenderPass<'_> {
         buf: &mut Buffer,
         style: &RatatuiResolvedStyle,
     ) {
+        let _safe_href = SafeAttributes::safe_url(node, "href", false, &mut self.ctx.diagnostics);
         let focused = self.is_focused(node);
-        let label = self.store.text_content(node.id).trim().to_owned();
+        let hovered = self.is_hovered(node);
+        let label = node
+            .attr("label")
+            .or_else(|| node.attr("aria-label"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
         let icon = if self.palette.unicode { "↗ " } else { "-> " };
         let text = format!("{icon}{label}");
         let w = u16::try_from(text.chars().count()).unwrap_or(area.width).min(area.width);
         let rect = Rect::new(area.x, area.y, w.max(1), 1);
         self.register_interactive(node.id, rect);
 
-        let lstyle = if focused {
+        let mut lstyle = if focused {
             self.palette.focus_style()
         } else {
             let mut s = style.to_ratatui_style(false, self.palette.depth);
@@ -1753,6 +2191,9 @@ impl RenderPass<'_> {
             }
             s.add_modifier(Modifier::UNDERLINED)
         };
+        if hovered && !focused {
+            lstyle = lstyle.add_modifier(Modifier::BOLD);
+        }
         Paragraph::new(Line::from(Span::styled(text, lstyle))).render(rect, buf);
     }
 
@@ -1794,7 +2235,10 @@ impl RenderPass<'_> {
                 selected_idx = Some(row_idx);
             }
             let text = self.store.text_content(child.id).trim().to_owned();
-            let cstyle = resolve_node_style(&child, &mut self.ctx.diagnostics);
+            let cstyle = self
+                .session
+                .modifier_registry
+                .resolve_node_style(&child, &mut self.ctx.diagnostics);
             let mut item_style = cstyle.to_ratatui_style(false, self.palette.depth);
             if item_style.fg.is_none() && self.palette.fg != Color::Reset {
                 item_style = item_style.fg(self.palette.fg);
@@ -1944,16 +2388,19 @@ impl RenderPass<'_> {
     }
 
     fn render_gauge(
-        &self,
+        &mut self,
         node: &StoredNode,
         area: Rect,
         buf: &mut Buffer,
         style: &RatatuiResolvedStyle,
     ) {
-        let ratio = parse_ratio_attr(node);
+        let raw_ratio = parse_ratio_attr(node, &mut self.ctx.diagnostics);
+        let ratio = self.session.smoothed_value(node.id, raw_ratio).clamp(0.0, 1.0);
+        let aria = node.aria_attributes();
         let label = node
             .attr("label")
             .map(str::to_owned)
+            .or(aria.value_text)
             .unwrap_or_else(|| format!("{:.0}%", ratio * 100.0));
         let fill_color = style
             .gauge_fg
@@ -1987,16 +2434,19 @@ impl RenderPass<'_> {
     }
 
     fn render_line_gauge(
-        &self,
+        &mut self,
         node: &StoredNode,
         area: Rect,
         buf: &mut Buffer,
         style: &RatatuiResolvedStyle,
     ) {
-        let ratio = parse_ratio_attr(node);
+        let raw_ratio = parse_ratio_attr(node, &mut self.ctx.diagnostics);
+        let ratio = self.session.smoothed_value(node.id, raw_ratio).clamp(0.0, 1.0);
+        let aria = node.aria_attributes();
         let label = node
             .attr("label")
             .map(str::to_owned)
+            .or(aria.value_text)
             .unwrap_or_else(|| format!("{:.0}%", ratio * 100.0));
         let fill_color = style
             .gauge_fg
@@ -2031,6 +2481,98 @@ impl RenderPass<'_> {
             .filled_symbol(filled_sym)
             .unfilled_symbol(unfilled_sym)
             .render(inner, buf);
+    }
+
+    fn render_progress_bar(
+        &mut self,
+        node: &StoredNode,
+        area: Rect,
+        buf: &mut Buffer,
+        style: &RatatuiResolvedStyle,
+    ) {
+        let indeterminate = node
+            .attr("indeterminate")
+            .is_some_and(vml_parser::parse_bool_attr)
+            || (node.attr("ratio").is_none()
+                && node.attr("percent").is_none()
+                && node.attr("value").is_none()
+                && node.control_state.is_none()
+                && node.attr("aria-valuenow").is_none());
+        let inner = self.apply_container_chrome(node, area, buf, style, false);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let aria = node.aria_attributes();
+        let fill_color = style
+            .gauge_fg
+            .or(style.fg)
+            .map(|c| adapt_color(c, self.palette.depth))
+            .unwrap_or(self.palette.accent);
+        let fill_style = if self.palette.depth == FyreColorDepth::Mono {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(fill_color).add_modifier(Modifier::BOLD)
+        };
+
+        if indeterminate {
+            let label = node
+                .attr("label")
+                .or(aria.label.as_deref())
+                .unwrap_or("Working...");
+            let track_w = usize::from(inner.width).saturating_sub(label.chars().count() + 4).clamp(6, 28);
+            let seg = (track_w / 3).max(2);
+            let pos = if self.palette.reduced_motion {
+                0
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                let p = (self.ctx.tick as usize) % track_w.max(1);
+                p
+            };
+            let (fill_ch, empty_ch) = if self.palette.unicode { ('█', '░') } else { ('#', '-') };
+            let mut bar = String::with_capacity(track_w);
+            for i in 0..track_w {
+                let in_seg = (i >= pos && i < pos + seg)
+                    || (pos + seg > track_w && i < (pos + seg) % track_w);
+                bar.push(if in_seg { fill_ch } else { empty_ch });
+            }
+            let line = Line::from(vec![
+                Span::styled(format!("{label} "), self.palette.text_style()),
+                Span::raw("["),
+                Span::styled(bar, fill_style),
+                Span::raw("]"),
+            ]);
+            Paragraph::new(line).render(Rect::new(inner.x, inner.y, inner.width, 1), buf);
+            return;
+        }
+
+        let raw_ratio = parse_ratio_attr(node, &mut self.ctx.diagnostics);
+        let ratio = self.session.smoothed_value(node.id, raw_ratio).clamp(0.0, 1.0);
+        let label = node
+            .attr("label")
+            .map(str::to_owned)
+            .or(aria.value_text)
+            .unwrap_or_else(|| format!("{:.0}%", ratio * 100.0));
+        let track_w = usize::from(inner.width)
+            .saturating_sub(label.chars().count() + 10)
+            .clamp(8, 36);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let filled = ((ratio * track_w as f64).round() as usize).min(track_w);
+        let (fill_ch, empty_ch) = if self.palette.unicode { ('█', '░') } else { ('#', '.') };
+        let left: String = std::iter::repeat_n(fill_ch, filled).collect();
+        let right: String = std::iter::repeat_n(empty_ch, track_w.saturating_sub(filled)).collect();
+        let line = Line::from(vec![
+            Span::styled(format!("{label} "), self.palette.text_style()),
+            Span::raw("["),
+            Span::styled(left, fill_style),
+            Span::styled(right, self.palette.muted_style()),
+            Span::raw("] "),
+            Span::styled(format!("{:.0}%", ratio * 100.0), fill_style),
+        ]);
+        Paragraph::new(line).render(Rect::new(inner.x, inner.y, inner.width, 1), buf);
     }
 
     fn render_sparkline(
@@ -2388,7 +2930,7 @@ impl RenderPass<'_> {
         if let Some(canonical) = KNOWN_TAGS.iter().find(|k| k.eq_ignore_ascii_case(tag)) {
             self.ctx.diagnostics.push(
                 FyreDiagnostic::warning(
-                    "ratatui.tag-casing",
+                    diag_codes::TAG_CASING,
                     format!(
                         "Unknown VML tag <{tag}> — VML tags are case-sensitive; did you mean <{canonical}>?"
                     ),
@@ -2398,7 +2940,7 @@ impl RenderPass<'_> {
         } else {
             self.ctx.diagnostics.push(
                 FyreDiagnostic::warning(
-                    "ratatui.unknown-tag",
+                    diag_codes::TAG_UNKNOWN,
                     format!("Unknown Ratatui VML tag <{tag}>; isolated with safe fallback."),
                 )
                 .with_node(node.id),
@@ -2454,7 +2996,9 @@ fn render_modal_overlay(
     let Some(node) = store.node(modal_id).cloned() else {
         return;
     };
-    let mut style = resolve_node_style(&node, &mut ctx.diagnostics);
+    let mut style = session
+        .modifier_registry
+        .resolve_node_style(&node, &mut ctx.diagnostics);
     if style.border.is_none() {
         style.border = Some(RatatuiBorderSpec::Double);
     }
@@ -2480,18 +3024,206 @@ fn render_modal_overlay(
 
     let modal_rect = centered_rect(viewport, modal_w, total_h);
     Clear.render(modal_rect, buf);
+    ctx.node_rects.push((modal_rect, modal_id));
 
     let mut nested_modals = Vec::new();
+    let mut nested_sheets = Vec::new();
+    let mut nested_covers = Vec::new();
     let mut pass = RenderPass {
         store,
         session,
         palette,
         ctx,
         deferred_modals: &mut nested_modals,
+        deferred_sheets: &mut nested_sheets,
+        deferred_covers: &mut nested_covers,
     };
     let inner = pass.apply_container_chrome(&node, modal_rect, buf, &style, true);
     let children = pass.layout_children(&node);
     pass.layout_vertical_children(&children, inner, buf, gap);
+}
+
+fn render_sheet_overlay(
+    store: &FyreStore,
+    sheet_id: FyreNodeId,
+    viewport: Rect,
+    buf: &mut Buffer,
+    session: &FyreTabSession,
+    palette: ThemePalette,
+    ctx: &mut RenderContext,
+) {
+    let Some(node) = store.node(sheet_id).cloned() else {
+        return;
+    };
+    let mut style = session
+        .modifier_registry
+        .resolve_node_style(&node, &mut ctx.diagnostics);
+    if style.border.is_none() {
+        style.border = Some(RatatuiBorderSpec::Rounded);
+    }
+    if style.border_fg.is_none() {
+        style.border_fg = Some(palette.accent_2);
+    }
+    if style.bg.is_none() && palette.bg_elevated != Color::Reset {
+        style.bg = Some(palette.bg_elevated);
+    }
+    if style.title.is_none() {
+        let handle = if palette.unicode { "─── Sheet ───" } else { "--- Sheet ---" };
+        style.title = Some(node.attr("title").unwrap_or(handle).to_owned());
+    }
+
+    // Distinct bottom-anchored floating sheet (~65% height, inset horizontally, leaving parent header visible).
+    let sheet_w = viewport.width.saturating_sub(4).max(20).min(viewport.width);
+    let sheet_h = ((u32::from(viewport.height) * 65) / 100)
+        .clamp(6, u32::from(viewport.height.saturating_sub(2).max(1)));
+    let sheet_h = u16::try_from(sheet_h).unwrap_or(viewport.height);
+    let x = viewport.x + viewport.width.saturating_sub(sheet_w) / 2;
+    let y = viewport.y + viewport.height.saturating_sub(sheet_h);
+    let sheet_rect = Rect::new(x, y, sheet_w, sheet_h);
+
+    Clear.render(sheet_rect, buf);
+    ctx.node_rects.push((sheet_rect, sheet_id));
+
+    let gap = style.gap.unwrap_or(1);
+    let mut nested_modals = Vec::new();
+    let mut nested_sheets = Vec::new();
+    let mut nested_covers = Vec::new();
+    let mut pass = RenderPass {
+        store,
+        session,
+        palette,
+        ctx,
+        deferred_modals: &mut nested_modals,
+        deferred_sheets: &mut nested_sheets,
+        deferred_covers: &mut nested_covers,
+    };
+    let inner = pass.apply_container_chrome(&node, sheet_rect, buf, &style, true);
+    let children = pass.layout_children(&node);
+    pass.layout_vertical_children(&children, inner, buf, gap);
+}
+
+fn render_fullscreen_cover_overlay(
+    store: &FyreStore,
+    cover_id: FyreNodeId,
+    viewport: Rect,
+    buf: &mut Buffer,
+    session: &FyreTabSession,
+    palette: ThemePalette,
+    ctx: &mut RenderContext,
+) {
+    let Some(node) = store.node(cover_id).cloned() else {
+        return;
+    };
+    let mut style = session
+        .modifier_registry
+        .resolve_node_style(&node, &mut ctx.diagnostics);
+    if style.bg.is_none() && palette.bg_surface != Color::Reset {
+        style.bg = Some(palette.bg_surface);
+    }
+    if style.border.is_none() {
+        style.border = Some(RatatuiBorderSpec::Thick);
+    }
+    if style.border_fg.is_none() {
+        style.border_fg = Some(palette.accent);
+    }
+    if style.title.is_none() {
+        style.title = Some(
+            node.attr("title")
+                .unwrap_or("Full Screen Cover")
+                .to_owned(),
+        );
+    }
+
+    // Full-bleed cover clears and occupies the entire viewport.
+    Clear.render(viewport, buf);
+    ctx.node_rects.push((viewport, cover_id));
+
+    let gap = style.gap.unwrap_or(1);
+    let mut nested_modals = Vec::new();
+    let mut nested_sheets = Vec::new();
+    let mut nested_covers = Vec::new();
+    let mut pass = RenderPass {
+        store,
+        session,
+        palette,
+        ctx,
+        deferred_modals: &mut nested_modals,
+        deferred_sheets: &mut nested_sheets,
+        deferred_covers: &mut nested_covers,
+    };
+    let inner = pass.apply_container_chrome(&node, viewport, buf, &style, true);
+    let children = pass.layout_children(&node);
+    pass.layout_vertical_children(&children, inner, buf, gap);
+}
+
+fn render_subtree_presentation(
+    subtree: &FyreSubtreeNode,
+    fullscreen: bool,
+    viewport: Rect,
+    buf: &mut Buffer,
+    session: &FyreTabSession,
+    palette: ThemePalette,
+    ctx: &mut RenderContext,
+) {
+    let mut sub_store = FyreStore::new();
+    sub_store.load_subtree(subtree);
+    let Some(rid) = sub_store.root_id() else {
+        return;
+    };
+    if fullscreen {
+        render_fullscreen_cover_overlay(&sub_store, rid, viewport, buf, session, palette, ctx);
+    } else {
+        render_sheet_overlay(&sub_store, rid, viewport, buf, session, palette, ctx);
+    }
+}
+
+fn render_node_highlight_overlay(
+    store: &FyreStore,
+    node_id: FyreNodeId,
+    target: Rect,
+    viewport: Rect,
+    buf: &mut Buffer,
+    palette: ThemePalette,
+) {
+    if target.width == 0 || target.height == 0 {
+        return;
+    }
+    let hi_color = adapt_color(Color::Rgb(236, 72, 153), palette.depth);
+    let hi_style = if palette.depth == FyreColorDepth::Mono {
+        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White).bg(hi_color).add_modifier(Modifier::BOLD)
+    };
+    let border_style = Style::default().fg(hi_color).add_modifier(Modifier::BOLD);
+
+    let x_end = target.x.saturating_add(target.width).min(viewport.x.saturating_add(viewport.width));
+    let y_end = target.y.saturating_add(target.height).min(viewport.y.saturating_add(viewport.height));
+    for y in target.y..y_end {
+        for x in target.x..x_end {
+            let on_edge = x == target.x || x + 1 == x_end || y == target.y || y + 1 == y_end;
+            if on_edge && let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_style(border_style);
+            }
+        }
+    }
+
+    let tag = store.node(node_id).map_or("Node", |n| n.tag.as_str());
+    let id_suffix = store
+        .node(node_id)
+        .and_then(StoredNode::id_attr)
+        .map_or_else(String::new, |id| format!("#{id}"));
+    let badge = format!(" <{tag}{id_suffix}> {}x{} @({},{}) ", target.width, target.height, target.x, target.y);
+    let badge_w = u16::try_from(badge.chars().count()).unwrap_or(viewport.width).min(viewport.width);
+    let badge_y = if target.y > viewport.y {
+        target.y - 1
+    } else if target.y.saturating_add(target.height) < viewport.y.saturating_add(viewport.height) {
+        target.y.saturating_add(target.height)
+    } else {
+        target.y
+    };
+    let badge_x = target.x.min(viewport.x + viewport.width.saturating_sub(badge_w));
+    Paragraph::new(Line::from(Span::styled(badge, hi_style)))
+        .render(Rect::new(badge_x, badge_y, badge_w, 1), buf);
 }
 
 fn render_lifecycle_overlay(
@@ -2553,6 +3285,8 @@ fn render_lifecycle_overlay(
         ..RenderContext::default()
     };
     let mut nested = Vec::new();
+    let mut nested_sheets = Vec::new();
+    let mut nested_covers = Vec::new();
     if let Some(rid) = tpl_store.root_id() {
         let mut pass = RenderPass {
             store: &tpl_store,
@@ -2560,6 +3294,8 @@ fn render_lifecycle_overlay(
             palette,
             ctx: &mut local_ctx,
             deferred_modals: &mut nested,
+            deferred_sheets: &mut nested_sheets,
+            deferred_covers: &mut nested_covers,
         };
         pass.render_node(rid, inner, buf);
     }
@@ -2776,11 +3512,14 @@ fn measure_node_height(
         FyreNodeKind::Fragment => measure_vertical_children(store, &node.children, width, 0, session),
         FyreNodeKind::Element => {
             let mut dummy = Vec::new();
-            let style = resolve_node_style(node, &mut dummy);
+            let style = session.modifier_registry.resolve_node_style(node, &mut dummy);
             if let Some(RatatuiSize::Fixed(h)) = style.height {
                 return h;
             }
-            if matches!(node.tag.as_str(), "head" | "Modal" | "Popup") {
+            if matches!(
+                node.tag.as_str(),
+                "head" | "Modal" | "Popup" | "Sheet" | "FullScreenCover"
+            ) {
                 return 0;
             }
 
@@ -2945,13 +3684,15 @@ fn measure_node_height(
                     let hdr_h: u16 = if has_header { 2 } else { 0 };
                     hdr_h.saturating_add(u16::try_from(rows.max(1)).unwrap_or(1))
                 }
+                "AsyncImage" => 6,
                 "Sparkline" => 3,
                 "BarChart" => 7,
                 "Canvas" => 10,
-                "Spacer" | "Divider" | "Rule" | "Badge" | "Tag" | "Button" | "TextInput"
-                | "Input" | "TextField" | "SearchBar" | "Checkbox" | "Toggle" | "Switch"
-                | "RadioItem" | "Slider" | "Stepper" | "Tabs" | "Tab" | "Link" | "Gauge"
-                | "LineGauge" | "Spinner" | "PhaseAnimator" | "AnimatedCounter" | "Clear" => 1,
+                "Spacer" | "Divider" | "Rule" | "Badge" | "Tag" | "StatusBadge" | "Image"
+                | "Button" | "TextInput" | "Input" | "TextField" | "SearchBar" | "Checkbox"
+                | "Toggle" | "Switch" | "RadioItem" | "Slider" | "Stepper" | "Tabs" | "Tab"
+                | "Link" | "Gauge" | "LineGauge" | "ProgressBar" | "ProgressView" | "Spinner"
+                | "PhaseAnimator" | "AnimatedCounter" | "Clear" => 1,
                 _ => 1,
             };
 
@@ -3006,6 +3747,8 @@ fn measure_inline_width(
     match node.tag.as_str() {
         "Button" => base.saturating_add(5),
         "Badge" | "Tag" => base.saturating_add(2),
+        "StatusBadge" => base.saturating_add(5),
+        "Image" => base.saturating_add(4),
         "Link" => base.saturating_add(3),
         "Checkbox" | "RadioItem" => base.saturating_add(5),
         "Toggle" | "Switch" => base.saturating_add(7),
@@ -3064,18 +3807,53 @@ fn parse_grid_columns(raw: Option<&str>, width: u16) -> Vec<Constraint> {
     }
 }
 
-fn parse_ratio_attr(node: &StoredNode) -> f64 {
-    if let Some(FyreControlState::Number(n)) = node.control_state {
-        return if n > 1.0 { (n / 100.0).clamp(0.0, 1.0) } else { n.clamp(0.0, 1.0) };
+fn parse_ratio_attr(node: &StoredNode, diagnostics: &mut Vec<FyreDiagnostic>) -> f64 {
+    let has_explicit_numeric = node.attr("ratio").is_some()
+        || node.attr("percent").is_some()
+        || node.attr("value").is_some();
+    let aria = node.aria_attributes();
+    if !has_explicit_numeric
+        && let Some(now) = aria.value_now
+    {
+        let min = aria.value_min.unwrap_or(0.0);
+        let max = aria.value_max.unwrap_or(if now > 1.0 { 100.0 } else { 1.0 });
+        if (max - min).abs() > f64::EPSILON {
+            return ((now - min) / (max - min)).clamp(0.0, 1.0);
+        }
     }
-    if let Some(r) = node.attr("ratio").and_then(|s| s.parse::<f64>().ok()) {
-        return r.clamp(0.0, 1.0);
+    if let Some(n) = node.control_state.as_ref().and_then(FyreControlState::as_number) {
+        let min = node
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::min)
+            .unwrap_or(0.0);
+        let max = node
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::max)
+            .unwrap_or(if n > 1.0 { 100.0 } else { 1.0 });
+        if (max - min).abs() > f64::EPSILON {
+            return ((n - min) / (max - min)).clamp(0.0, 1.0);
+        }
+        return n.clamp(0.0, 1.0);
     }
-    if let Some(p) = node.attr("percent").and_then(|s| s.parse::<f64>().ok()) {
+    if node.attr("ratio").is_some() {
+        return SafeAttributes::clamped_f64(node, "ratio", 0.0, 1.0, 0.0, diagnostics);
+    }
+    if node.attr("percent").is_some() {
+        let p = SafeAttributes::clamped_f64(node, "percent", 0.0, 100.0, 0.0, diagnostics);
         return (p / 100.0).clamp(0.0, 1.0);
     }
-    if let Some(v) = node.attr("value").and_then(|s| s.parse::<f64>().ok()) {
-        return if v > 1.0 { (v / 100.0).clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) };
+    if node.attr("value").is_some() {
+        let v = SafeAttributes::finite_f64(node, "value", 0.0, diagnostics);
+        let max = if node.attr("max").is_some() {
+            SafeAttributes::non_negative_f64(node, "max", 100.0, diagnostics).max(f64::EPSILON)
+        } else if v > 1.0 {
+            100.0
+        } else {
+            1.0
+        };
+        return (v / max).clamp(0.0, 1.0);
     }
     0.0
 }

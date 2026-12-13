@@ -1,4 +1,4 @@
-//! Shared reactive state and VML 2.0 (`text/ratatui+vml`) document builders for all 14 showcase screens.
+//! Shared reactive state and VML 2.0 (`text/ratatui+vml`) document builders for all 16 showcase screens.
 
 use fyre_bridge::FyreClientProfile;
 
@@ -98,6 +98,15 @@ pub struct ShowcaseState {
     pub bench_p95_us: u64,
     pub bench_max_us: u64,
     pub bench_rows: Vec<String>,
+
+    // 15 Media & Icons
+    pub media_sample: String,
+
+    // 16 Indicators
+    pub ind_progress: f64,
+    pub ind_indeterminate: bool,
+    pub ind_status: String,
+    pub ind_aria_note: String,
 }
 
 impl Default for ShowcaseState {
@@ -160,6 +169,13 @@ impl Default for ShowcaseState {
             bench_rows: (1..=20)
                 .map(|i| format!("Row #{i:02} · Ready (0 mutations)"))
                 .collect(),
+
+            media_sample: "ember".to_owned(),
+
+            ind_progress: 0.72,
+            ind_indeterminate: false,
+            ind_status: "online".to_owned(),
+            ind_aria_note: "System health nominal (72%)".to_owned(),
         }
     }
 }
@@ -1070,6 +1086,156 @@ pub fn build_benchmark_vml(state: &ShowcaseState) -> String {
             p95 = state.bench_p95_us,
             max_us = state.bench_max_us,
             throughput = xml_escape(&throughput),
+        ),
+    )
+}
+
+/// Route 15: `/media` — `<AsyncImage>` half-block/ASCII terminal renderer & `<Image>` icons.
+#[must_use]
+pub fn build_media_vml(state: &ShowcaseState, profile: &FyreClientProfile) -> String {
+    let (src, alt, caption) = match state.media_sample.as_str() {
+        "spectrum" => (
+            "fyre://sample/spectrum",
+            "TrueColor RGB gradient spectrum",
+            "Procedural 32x16 TrueColor spectrum rendered via half-block ▀/▄ cells",
+        ),
+        "topology" => (
+            "fyre://sample/topology",
+            "Wavefront network topology map",
+            "Waveform topology bitmap with bounded 64-entry / 4 MiB LRU image cache",
+        ),
+        "checker" => (
+            "fyre://sample/checker",
+            "Calibration checkerboard bitmap",
+            "High-contrast calibration pattern adapting cleanly to Ansi256 & Mono ASCII",
+        ),
+        "broken" => (
+            "https://offline.invalid/missing-asset.png",
+            "Remote artwork unavailable — safe alt fallback rendered",
+            "Demonstrates graceful alt-text fallback when a remote HTTP asset fails",
+        ),
+        _ => (
+            "fyre://sample/ember",
+            "Fyre Ember radial glow bitmap",
+            "Fyre Ember radial bitmap — 2 vertical pixels per terminal cell via ▀/▄",
+        ),
+    };
+    let mode = if profile.unicode && profile.color_depth != fyre_bridge::FyreColorDepth::Mono {
+        "Half-Block TrueColor (▀/▄)"
+    } else {
+        "ASCII Luminance Ramp ( .:-=+*#%@)"
+    };
+    let btn_var = |name: &str| {
+        if state.media_sample == name { "primary" } else { "secondary" }
+    };
+
+    wrap_vml(
+        "Media, AsyncImage & Icons",
+        "",
+        &format!(
+            r#"      <Block class="hero" title="Terminal Media — &lt;AsyncImage&gt; &amp; &lt;Image systemName&gt;">
+        <Text>Mode: <Span style="fg(#38bdf8); bold()">{mode}</Span> · Sample: <Span style="fg(#fbbf24); bold()">{sample}</Span></Text>
+        <HStack gap="1">
+          <Button id="media-sample-ember" variant="{v_ember}">Ember</Button>
+          <Button id="media-sample-spectrum" variant="{v_spec}">Spectrum</Button>
+          <Button id="media-sample-topology" variant="{v_topo}">Topology</Button>
+          <Button id="media-sample-checker" variant="{v_chk}">Checker</Button>
+          <Button id="media-sample-broken" variant="{v_brk}">Alt Fallback</Button>
+        </HStack>
+      </Block>
+      <Grid columns="2" gap="1">
+        <Block class="card accent" title="AsyncImage Preview">
+          <AsyncImage id="media-preview" src="{src}" alt="{alt}" style="height(7)" />
+          <Text class="muted">{caption}</Text>
+        </Block>
+        <Block class="card" title="System Icon Catalog (&lt;Image systemName&gt;)">
+          <VStack gap="0">
+            <HStack gap="2">
+              <Image systemName="sparkles" label="sparkles" />
+              <Image systemName="flame.fill" label="flame.fill" />
+            </HStack>
+            <HStack gap="2">
+              <Image systemName="bolt.fill" label="bolt.fill" />
+              <Image systemName="checkmark.circle.fill" label="checkmark" />
+            </HStack>
+            <HStack gap="2">
+              <Image systemName="exclamationmark.triangle" label="warning" />
+              <Image systemName="wifi" label="wifi" />
+            </HStack>
+            <HStack gap="2">
+              <Image systemName="folder.fill" label="folder.fill" />
+              <Image systemName="terminal" label="terminal" />
+            </HStack>
+            <HStack gap="2">
+              <Image systemName="lock.fill" label="lock.fill" />
+              <Image systemName="cpu" label="cpu" />
+            </HStack>
+            <HStack gap="2">
+              <Image systemName="globe" label="globe" />
+              <Image systemName="doc.on.doc" label="clipboard" />
+            </HStack>
+          </VStack>
+        </Block>
+      </Grid>"#,
+            sample = xml_escape(&state.media_sample),
+            v_ember = btn_var("ember"),
+            v_spec = btn_var("spectrum"),
+            v_topo = btn_var("topology"),
+            v_chk = btn_var("checker"),
+            v_brk = btn_var("broken"),
+        ),
+    )
+}
+
+/// Route 16: `/indicators` — Gauges, ProgressBar, Spinner, StatusBadge & WAI-ARIA live regions.
+#[must_use]
+pub fn build_indicators_vml(state: &ShowcaseState) -> String {
+    let pct = (state.ind_progress * 100.0).round();
+    let indet_attr = if state.ind_indeterminate { "true" } else { "false" };
+    let status_lbl = match state.ind_status.as_str() {
+        "degraded" => "Degraded Latency",
+        "syncing" => "Syncing State",
+        "offline" => "Offline Mode",
+        "error" => "Shard Error",
+        _ => "Cluster Online",
+    };
+
+    wrap_vml(
+        "Gauges, Progress & Status Indicators",
+        "",
+        &format!(
+            r#"      <Block class="hero" title="Indicators — Gauges, ProgressBar, Spinner &amp; StatusBadge">
+        <HStack gap="1">
+          <Button id="ind-dec" variant="secondary">-10%</Button>
+          <Button id="ind-inc" variant="primary">+10%</Button>
+          <Button id="ind-toggle-indet" variant="tonal">Indeterminate: {indet_lbl}</Button>
+          <Button id="ind-cycle-status" variant="outlined">Cycle Status</Button>
+          <Button id="ind-reset" variant="secondary">Reset</Button>
+        </HStack>
+        <Text id="ind-aria-live" role="status" aria-live="polite" class="success">{aria_note}</Text>
+      </Block>
+      <Block class="card accent" title="Determinate &amp; Indeterminate Progress">
+        <Gauge id="ind-gauge" ratio="{ratio:.2}" label="Release Rollout ({pct:.0}%)" />
+        <LineGauge id="ind-line-gauge" ratio="{ratio:.2}" label="Sync Pipeline" />
+        <ProgressBar id="ind-progress" ratio="{ratio:.2}" indeterminate="{indet_attr}" label="Worker Batch" />
+        <HStack gap="2">
+          <Spinner label="Active Heartbeat" />
+          <StatusBadge id="ind-live-badge" status="{live_status}" label="{status_lbl}" />
+        </HStack>
+      </Block>
+      <Block class="card" title="Semantic StatusBadge Gallery">
+        <HStack gap="2">
+          <StatusBadge status="online" label="Online" />
+          <StatusBadge status="warn" label="Degraded" />
+          <StatusBadge status="syncing" label="Syncing" />
+          <StatusBadge status="offline" label="Offline" />
+          <StatusBadge status="error" label="Critical" />
+        </HStack>
+      </Block>"#,
+            ratio = state.ind_progress.clamp(0.0, 1.0),
+            indet_lbl = if state.ind_indeterminate { "ON" } else { "OFF" },
+            live_status = xml_escape(&state.ind_status),
+            aria_note = xml_escape(&state.ind_aria_note),
         ),
     )
 }

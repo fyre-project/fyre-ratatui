@@ -1,10 +1,10 @@
-//! Showcase route registry and terminal target presets for the 14-screen Ratatui showcase.
+//! Showcase route registry and terminal target presets for the 16-screen Ratatui showcase.
 
 use fyre_bridge::{
     FYRE_DIALECT, FyreClientProfile, FyreColorDepth, FyreColorScheme, FyreTerminalTarget,
 };
 
-/// All 14 interactive screens in the Fyre Ratatui Showcase.
+/// All 16 interactive screens in the Fyre Ratatui Showcase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShowcaseRoute {
     /// 01: Counter & Live Atomic Diffs.
@@ -35,11 +35,15 @@ pub enum ShowcaseRoute {
     Resiliency,
     /// 14: 200-Op Live RenderCommit Burst Benchmark.
     Benchmark,
+    /// 15: Terminal Media (`<AsyncImage>` Half-Block/ASCII & `<Image>` Icons).
+    Media,
+    /// 16: Indicators (`<Gauge>`, `<LineGauge>`, `<ProgressBar>`, `<Spinner>`, `<StatusBadge>`).
+    Indicators,
 }
 
 impl ShowcaseRoute {
-    /// Ordered list of all 14 showcase routes.
-    pub const ALL: [Self; 14] = [
+    /// Ordered list of all 16 showcase routes.
+    pub const ALL: [Self; 16] = [
         Self::Counter,
         Self::TerminalNative,
         Self::Vss,
@@ -54,6 +58,8 @@ impl ShowcaseRoute {
         Self::Lifecycle,
         Self::Resiliency,
         Self::Benchmark,
+        Self::Media,
+        Self::Indicators,
     ];
 
     /// Canonical route path (e.g. `"/vss"`).
@@ -74,6 +80,8 @@ impl ShowcaseRoute {
             Self::Lifecycle => "/lifecycle",
             Self::Resiliency => "/resiliency",
             Self::Benchmark => "/benchmark",
+            Self::Media => "/media",
+            Self::Indicators => "/indicators",
         }
     }
 
@@ -95,6 +103,8 @@ impl ShowcaseRoute {
             Self::Lifecycle => "Lifecycle Templates & Cache",
             Self::Resiliency => "Fault Isolation & Diagnostics",
             Self::Benchmark => "200-Op RenderCommit Burst",
+            Self::Media => "Media, AsyncImage & Icons",
+            Self::Indicators => "Indicators & Status",
         }
     }
 
@@ -116,6 +126,8 @@ impl ShowcaseRoute {
             Self::Lifecycle => "12 Lifecycle/PWA",
             Self::Resiliency => "13 Resiliency Lab",
             Self::Benchmark => "14 200-Op Bench",
+            Self::Media => "15 Media & Icons",
+            Self::Indicators => "16 Indicators",
         }
     }
 
@@ -137,6 +149,8 @@ impl ShowcaseRoute {
             Self::Lifecycle => "Offline",
             Self::Resiliency => "Faults",
             Self::Benchmark => "Bench",
+            Self::Media => "Media",
+            Self::Indicators => "Status",
         }
     }
 
@@ -158,6 +172,8 @@ impl ShowcaseRoute {
             Self::Lifecycle => 11,
             Self::Resiliency => 12,
             Self::Benchmark => 13,
+            Self::Media => 14,
+            Self::Indicators => 15,
         }
     }
 
@@ -226,6 +242,30 @@ impl TargetPreset {
             Self::Ssh => "SSH 256-Color",
             Self::Mono => "Monochrome ASCII",
             Self::Light => "Light Theme",
+        }
+    }
+
+    /// Short pill label for header bar button.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Narrow => "Narrow",
+            Self::Ssh => "SSH-256",
+            Self::Mono => "Mono",
+            Self::Light => "Light",
+        }
+    }
+
+    /// Cycles to the next target preset.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Desktop => Self::Narrow,
+            Self::Narrow => Self::Ssh,
+            Self::Ssh => Self::Mono,
+            Self::Mono => Self::Light,
+            Self::Light => Self::Desktop,
         }
     }
 

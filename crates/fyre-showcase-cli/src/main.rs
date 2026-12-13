@@ -3,16 +3,20 @@
 //! Supports full interactive crossterm TUI mode as well as deterministic headless `--dump`
 //! rendering via Ratatui's `TestBackend`.
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use fyre_bridge::{FyreClientProfile, VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
+use fyre_bridge::{VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
+use fyre_ratatui::detect_terminal_profile;
 use fyre_showcase_kit::{ShowcaseApp, ShowcaseController, ShowcaseRoute, TargetPreset};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -21,6 +25,7 @@ use ratatui::backend::CrosstermBackend;
 struct CliOptions {
     route: ShowcaseRoute,
     dump: bool,
+    bench: bool,
     cols: Option<u16>,
     rows: Option<u16>,
     ansi: bool,
@@ -33,6 +38,7 @@ impl Default for CliOptions {
         Self {
             route: ShowcaseRoute::Counter,
             dump: false,
+            bench: false,
             cols: None,
             rows: None,
             ansi: false,
@@ -53,6 +59,9 @@ fn parse_args() -> Result<CliOptions, String> {
             }
             "--dump" => {
                 opts.dump = true;
+            }
+            "--bench" => {
+                opts.bench = true;
             }
             "--ansi" => {
                 opts.ansi = true;
@@ -116,6 +125,7 @@ fn print_help() {
     println!("OPTIONS:");
     println!("  --route <path>    Start on a showcase route (default: /counter)");
     println!("  --dump            Render a deterministic headless TestBackend frame to stdout");
+    println!("  --bench           Run Release performance budget benchmark (200-op burst + 16 routes)");
     println!("  --cols <N>        Viewport width for --dump mode (default: 120)");
     println!("  --rows <N>        Viewport height for --dump mode (default: 36)");
     println!("  --ansi            Emit ANSI TrueColor escape codes in --dump mode");
@@ -134,7 +144,12 @@ impl TerminalGuard {
     fn enter() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
@@ -144,7 +159,12 @@ impl TerminalGuard {
     fn restore() {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+        let _ = execute!(
+            stdout,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
     }
 }
 
@@ -187,9 +207,10 @@ fn run_interactive(opts: &CliOptions) -> io::Result<()> {
     let mut terminal = TerminalGuard::enter()?;
     let size = terminal.size()?;
 
-    let mut profile = opts
-        .target
-        .map_or_else(|| FyreClientProfile::detect_from_env(size.width, size.height), TargetPreset::to_profile);
+    let mut profile = opts.target.map_or_else(
+        || detect_terminal_profile(size.width, size.height, Duration::from_millis(50)),
+        TargetPreset::to_profile,
+    );
     profile.cols = size.width;
     profile.rows = size.height;
 
@@ -207,6 +228,13 @@ fn run_interactive(opts: &CliOptions) -> io::Result<()> {
     loop {
         terminal.draw(|frame| app.draw(frame))?;
 
+        // Flush any OSC-52 clipboard sequence emitted by Source Inspector [Copy].
+        if let Some(osc52) = app.controller.last_clipboard_osc52.take() {
+            let mut out = io::stdout();
+            let _ = out.write_all(osc52.as_bytes());
+            let _ = out.flush();
+        }
+
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
             match event::read()? {
@@ -217,6 +245,9 @@ fn run_interactive(opts: &CliOptions) -> io::Result<()> {
                 }
                 Event::Mouse(mouse) => {
                     app.controller.handle_mouse(mouse);
+                }
+                Event::Paste(text) => {
+                    app.controller.handle_paste(&text);
                 }
                 Event::Resize(cols, rows) => {
                     app.controller.resize(cols, rows);
@@ -234,6 +265,63 @@ fn run_interactive(opts: &CliOptions) -> io::Result<()> {
     Ok(())
 }
 
+fn run_benchmark() -> ExitCode {
+    let profile = TargetPreset::Desktop.to_profile();
+    let mut controller = ShowcaseController::with_route(profile, ShowcaseRoute::Benchmark);
+    controller.run_200_op_benchmark();
+
+    let (bench_ops, bench_total_us, bench_p50_us, bench_p95_us, bench_max_us) = controller
+        .state
+        .lock()
+        .map(|s| {
+            (
+                s.bench_ops,
+                s.bench_total_us,
+                s.bench_p50_us,
+                s.bench_p95_us,
+                s.bench_max_us,
+            )
+        })
+        .unwrap_or((0, 0, 0, 0, 0));
+
+    let mut app = ShowcaseApp::new(controller);
+    let mut route_times_us = Vec::with_capacity(ShowcaseRoute::ALL.len());
+    let routes_start = Instant::now();
+    for route in ShowcaseRoute::ALL {
+        let t0 = Instant::now();
+        app.controller.select_route(route);
+        let _frame = app.render_dump(120, 36, false);
+        #[allow(clippy::cast_possible_truncation)]
+        route_times_us.push(t0.elapsed().as_micros() as u64);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let routes_total_us = routes_start.elapsed().as_micros() as u64;
+    route_times_us.sort_unstable();
+    let route_p50_us = route_times_us[route_times_us.len() / 2];
+    let route_max_us = *route_times_us.last().unwrap_or(&0);
+
+    #[allow(clippy::cast_precision_loss)]
+    let bench_total_ms = bench_total_us as f64 / 1000.0;
+    #[allow(clippy::cast_precision_loss)]
+    let routes_total_ms = routes_total_us as f64 / 1000.0;
+    println!("Fyre Ratatui Performance Benchmark");
+    println!(
+        "  200-op RenderCommit burst : ops={bench_ops} total={bench_total_ms:.2}ms p50={bench_p50_us}µs p95={bench_p95_us}µs max={bench_max_us}µs"
+    );
+    println!(
+        "  16-route full render sweep: routes={} total={routes_total_ms:.2}ms p50={route_p50_us}µs max={route_max_us}µs",
+        ShowcaseRoute::ALL.len()
+    );
+
+    // Performance budgets: 200-op burst < 250ms, 16-route render sweep < 500ms.
+    if bench_ops != 200 || bench_total_us > 250_000 || routes_total_us > 500_000 {
+        eprintln!("FAIL: performance budget exceeded!");
+        return ExitCode::FAILURE;
+    }
+    println!("  Budget status             : PASS");
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(o) => o,
@@ -246,6 +334,10 @@ fn main() -> ExitCode {
     if opts.help {
         print_help();
         return ExitCode::SUCCESS;
+    }
+
+    if opts.bench {
+        return run_benchmark();
     }
 
     if opts.dump {
