@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/fyre-project/fyre-brand/main/svg/fyre-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/fyre-project/fyre-brand/main/svg/fyre-lockup-light.svg" />
+    <img alt="fyre" src="https://raw.githubusercontent.com/fyre-project/fyre-brand/main/svg/fyre-lockup-dark.svg" height="64" />
+  </picture>
+</p>
+
 # Fyre Ratatui
 
 A native **Ratatui 0.30.2** (`crossterm 0.29.0`) runtime for **VML (`text/ratatui+vml`)** and **View Style Sheets (`text/ratatui+vss` & `text/vss`)** in pure Rust.

@@ -23,7 +23,7 @@ fn all_14_routes_render_cleanly_at_wide_and_narrow_with_zero_diagnostics() {
         // Wide 120x36 (28-col sidebar present)
         let wide = app.render_dump(120, 36, false);
         assert!(
-            wide.contains("FYRE RATATUI"),
+            wide.contains("◆▲▴ fyre · ratatui"),
             "route {} missing wide sidebar",
             route.path()
         );
@@ -97,6 +97,10 @@ fn terminal_native_presets_update_accept_header_and_ascii_mono_fallback() {
     let mono = app.render_dump(120, 36, false);
     assert!(mono.contains("color-depth=mono"));
     assert!(mono.contains("+---"), "mono preset should use ASCII borders");
+    assert!(
+        mono.contains("* fyre · ratatui"),
+        "mono preset should degrade sidebar emblem cleanly"
+    );
 
     assert!(app.controller.activate_element_by_id("preset-light"));
     assert_eq!(

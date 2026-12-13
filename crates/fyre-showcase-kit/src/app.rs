@@ -145,22 +145,37 @@ impl ShowcaseApp {
     fn draw_sidebar(&mut self, frame: &mut Frame<'_>, area: Rect, theme: ShellTheme) {
         let focused = self.controller.focus_area == ShellFocus::Sidebar;
         let border_fg = if focused { theme.accent } else { theme.border };
-        let brand = if theme.unicode {
-            " ⚡ FYRE RATATUI "
+        let title_line = if theme.unicode && theme.depth != FyreColorDepth::Mono {
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled("◆", Style::default().fg(theme.ember_crimson)),
+                Span::styled("▲", Style::default().fg(theme.ember_coral)),
+                Span::styled("▴", Style::default().fg(theme.ember_amber)),
+                Span::styled(
+                    " fyre ",
+                    Style::default()
+                        .fg(theme.brand_fg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("· ratatui ", Style::default().fg(theme.fg_muted)),
+            ])
         } else {
-            " * FYRE RATATUI "
+            Line::from(vec![
+                Span::styled(
+                    " * fyre ",
+                    Style::default()
+                        .fg(theme.brand_fg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("· ratatui ", Style::default().fg(theme.fg_muted)),
+            ])
         };
 
         let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border_fg))
-            .title(Line::from(Span::styled(
-                brand,
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            )));
+            .title(title_line);
         if !theme.unicode {
             block = block.border_set(ASCII_BORDER);
         }
@@ -528,6 +543,10 @@ impl ShowcaseApp {
 struct ShellTheme {
     fg: Color,
     fg_muted: Color,
+    brand_fg: Color,
+    ember_crimson: Color,
+    ember_coral: Color,
+    ember_amber: Color,
     bg: Color,
     bg_bar: Color,
     border: Color,
@@ -542,10 +561,17 @@ struct ShellTheme {
 impl ShellTheme {
     fn from_profile(scheme: FyreColorScheme, depth: FyreColorDepth, unicode: bool) -> Self {
         let c = |color: Color| adapt_color(color, depth);
+        let ember_crimson = c(Color::Rgb(217, 38, 78));
+        let ember_coral = c(Color::Rgb(255, 90, 31));
+        let ember_amber = c(Color::Rgb(255, 183, 3));
         match scheme {
             FyreColorScheme::Dark => Self {
                 fg: c(Color::Rgb(226, 232, 240)),
                 fg_muted: c(Color::Rgb(148, 163, 184)),
+                brand_fg: c(Color::Rgb(248, 250, 252)),
+                ember_crimson,
+                ember_coral,
+                ember_amber,
                 bg: Color::Reset,
                 bg_bar: c(Color::Rgb(15, 23, 42)),
                 border: c(Color::Rgb(71, 85, 105)),
@@ -559,6 +585,10 @@ impl ShellTheme {
             FyreColorScheme::Light => Self {
                 fg: c(Color::Rgb(15, 23, 42)),
                 fg_muted: c(Color::Rgb(71, 85, 105)),
+                brand_fg: c(Color::Rgb(15, 17, 23)),
+                ember_crimson,
+                ember_coral,
+                ember_amber,
                 bg: c(Color::Rgb(248, 250, 252)),
                 bg_bar: c(Color::Rgb(226, 232, 240)),
                 border: c(Color::Rgb(148, 163, 184)),
