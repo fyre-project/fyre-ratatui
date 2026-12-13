@@ -1,0 +1,12 @@
+[package]
+name = "fyre-ratatui"
+description = "Native Ratatui renderer and runtime for Fyre VML 2.0 and VSS 1.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+fyre-bridge = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }

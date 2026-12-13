@@ -1,0 +1,18 @@
+[package]
+name = "fyre-showcase-cli"
+description = "CLI runner for the Fyre Ratatui interactive showcase"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "fyre-ratatui"
+path = "src/main.rs"
+
+[dependencies]
+fyre-bridge = { workspace = true }
+fyre-ratatui = { workspace = true }
+fyre-showcase-kit = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
