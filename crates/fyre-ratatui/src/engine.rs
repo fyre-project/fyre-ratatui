@@ -20,7 +20,7 @@ use fyre_bridge::{
     GeometrySnapshot, LocalVmlMockHost, diag_codes,
 };
 
-use crate::capabilities::{FyreCapability, FyreCapabilityRegistry};
+use crate::capabilities::{FyreCapability, FyreCapabilityRegistry, canonical_capability_id};
 use crate::devtools::FyreDevToolsServer;
 use crate::media::FyreImageCache;
 use crate::registry::{FyreElementDescriptor, FyreElementRegistry};
@@ -89,7 +89,10 @@ pub fn dialect_capabilities() -> FyreDialectCapabilities {
         "TextInput",
         "Input",
         "TextField",
+        "TextArea",
         "SearchBar",
+        "Select",
+        "Option",
         "Checkbox",
         "Toggle",
         "Switch",
@@ -300,6 +303,10 @@ pub struct FyreTabSession {
     pub modifier_registry: ModifierRegistry,
     /// Shared bounded LRU image cache for `<AsyncImage>`.
     pub image_cache: FyreImageCache,
+    /// Shared native terminal capability registry (for interactive modals like `TuiFilePickerModal`).
+    pub capabilities: FyreCapabilityRegistry,
+    /// Per-node character cursor indices for focused `<TextInput>`/`<TextArea>`/`<SearchBar>` controls.
+    pub text_cursors: HashMap<FyreNodeId, usize>,
 }
 
 impl FyreTabSession {
@@ -353,7 +360,34 @@ impl FyreTabSession {
             element_registry: FyreElementRegistry::new(),
             modifier_registry: ModifierRegistry::new(),
             image_cache: FyreImageCache::new(),
+            capabilities: FyreCapabilityRegistry::new(),
+            text_cursors: HashMap::new(),
         }
+    }
+
+    /// Returns the character cursor position for `node_id` clamped to `0..=char_len`
+    /// (defaults to `char_len` when untracked).
+    #[must_use]
+    pub fn text_cursor_for(&self, node_id: FyreNodeId, char_len: usize) -> usize {
+        if let Some(&pos) = self.text_cursors.get(&node_id) {
+            return pos.min(char_len);
+        }
+        if let Some(node) = self.store.node(node_id)
+            && let Some(fyre_bridge::FyreControlState::TextWithSelection {
+                selection_end: Some(end),
+                ..
+            }) = node.control_state
+            && end >= 0
+        {
+            #[allow(clippy::cast_sign_loss)]
+            return (end as usize).min(char_len);
+        }
+        char_len
+    }
+
+    /// Updates the character cursor position for `node_id`.
+    pub fn set_text_cursor(&mut self, node_id: FyreNodeId, pos: usize) {
+        self.text_cursors.insert(node_id, pos);
     }
 
     /// Returns `true` when this session is currently displaying a frozen back-stack snapshot
@@ -738,6 +772,7 @@ pub struct FyreEngine<H: FyreHost = LocalVmlMockHost> {
     deep_link_router: FyreDeepLinkRouter,
     reachability: FyreReachabilityMonitor,
     devtools: Option<FyreDevToolsServer>,
+    devtools_highlight_version: u64,
     diagnostic_log: FyreDiagnosticLog,
 }
 
@@ -757,6 +792,14 @@ impl<H: FyreHost> FyreEngine<H> {
     /// registers the 4 built-in TUI capabilities, and emits the boot-time `DialectManifest`.
     #[must_use]
     pub fn new(mut host: H) -> Self {
+        // Enable Tier 2 per-origin lifecycle disk cache (`~/.cache/fyre/ratatui/lifecycle/`) by default
+        // unless the host already configured an explicit cache directory.
+        if let Some(lifecycle_store) = host.lifecycle_templates_mut()
+            && lifecycle_store.cache_dir().is_none()
+        {
+            lifecycle_store.set_cache_dir(Some(FyreLifecycleTemplateStore::default_cache_dir()));
+        }
+
         let event_rx = host.subscribe_events();
         let capabilities = FyreCapabilityRegistry::with_tui_defaults();
         let element_registry = FyreElementRegistry::new();
@@ -789,6 +832,7 @@ impl<H: FyreHost> FyreEngine<H> {
             deep_link_router: FyreDeepLinkRouter::new(),
             reachability: FyreReachabilityMonitor::new(),
             devtools: None,
+            devtools_highlight_version: 0,
             diagnostic_log: FyreDiagnosticLog::new(),
         };
         engine.emit_dialect_manifest();
@@ -832,8 +876,9 @@ impl<H: FyreHost> FyreEngine<H> {
 
     /// Unregisters a capability by ID on this engine and host, re-emitting `DialectManifest`.
     pub fn unregister_capability(&mut self, capability_id: &str) -> bool {
-        let removed = self.capabilities.unregister(capability_id);
-        self.host.unregister_capability_id(capability_id);
+        let canonical = canonical_capability_id(capability_id);
+        let removed = self.capabilities.unregister(canonical);
+        self.host.unregister_capability_id(canonical);
         let _ = self.emit_dialect_manifest();
         removed
     }
@@ -845,8 +890,9 @@ impl<H: FyreHost> FyreEngine<H> {
         method: &str,
         payload_json: &str,
     ) -> Result<String, String> {
+        let canonical = canonical_capability_id(capability_id);
         self.host
-            .invoke_capability(capability_id, method, payload_json)
+            .invoke_capability(canonical, method, payload_json)
     }
 
     /// Registers a custom widget renderer and refreshes the host `DialectManifest`.
@@ -1001,6 +1047,7 @@ impl<H: FyreHost> FyreEngine<H> {
         session.element_registry = self.element_registry.clone();
         session.modifier_registry = self.modifier_registry.clone();
         session.image_cache = self.image_cache.clone();
+        session.capabilities = self.capabilities.clone();
         self.sessions.insert(tab_id, session);
         if self.active_tab.is_none() {
             self.active_tab = Some(tab_id);
@@ -1318,6 +1365,7 @@ impl<H: FyreHost> FyreEngine<H> {
             self.diagnostic_log.record(d.clone());
         })?;
         let info = server.info().clone();
+        self.devtools_highlight_version = 0;
         self.devtools = Some(server);
         self.sync_devtools_snapshot();
         Ok(info)
@@ -1338,16 +1386,18 @@ impl<H: FyreHost> FyreEngine<H> {
     }
 
     /// Syncs the active session's DOM, diagnostics, and geometry into [`FyreDevToolsServer`]
-    /// and pulls any remotely requested `NodeHighlightOverlay` target back into the session.
+    /// and pulls any remotely requested `NodeHighlightOverlay` target (including `null` clear)
+    /// back into the session.
     pub fn sync_devtools_snapshot(&mut self) {
         let Some(ref server) = self.devtools else {
             return;
         };
-        let highlight = server.highlighted_node();
+        let highlight_update = server.highlight_update_since(self.devtools_highlight_version);
         if let Some(active_id) = self.active_tab
             && let Some(session) = self.sessions.get_mut(&active_id)
         {
-            if highlight.is_some() {
+            if let Some((ver, highlight)) = highlight_update {
+                self.devtools_highlight_version = ver;
                 session.highlighted_node = highlight;
             }
             server.update_snapshot(
@@ -1365,7 +1415,16 @@ impl<H: FyreHost> FyreEngine<H> {
                 self.reload(tab_id);
                 true
             }
-            "back" | "go-back" => self.go_back(tab_id),
+            "back" | "go-back" => {
+                if self.go_back(tab_id) {
+                    true
+                } else if let Some(session) = self.sessions.get_mut(&tab_id) {
+                    session.active_lifecycle = None;
+                    true
+                } else {
+                    false
+                }
+            }
             "pop-to-root" | "root" => self.pop_to_root(tab_id),
             _ => false,
         }

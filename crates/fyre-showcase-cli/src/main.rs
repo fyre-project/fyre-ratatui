@@ -3,7 +3,7 @@
 //! Supports full interactive crossterm TUI mode as well as deterministic headless `--dump`
 //! rendering via Ratatui's `TestBackend`.
 
-use std::io::{self, Stdout, Write};
+use std::io::{self, Stdout};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -15,17 +15,21 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use fyre_bridge::{VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
+use fyre_bridge::{FyreDevToolsOptions, VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
 use fyre_ratatui::detect_terminal_profile;
 use fyre_showcase_kit::{ShowcaseApp, ShowcaseController, ShowcaseRoute, TargetPreset};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+
+const DEFAULT_DEVTOOLS_PORT: u16 = 9229;
 
 #[derive(Debug)]
 struct CliOptions {
     route: ShowcaseRoute,
     dump: bool,
     bench: bool,
+    devtools: bool,
+    devtools_port: u16,
     cols: Option<u16>,
     rows: Option<u16>,
     ansi: bool,
@@ -39,6 +43,8 @@ impl Default for CliOptions {
             route: ShowcaseRoute::Counter,
             dump: false,
             bench: false,
+            devtools: false,
+            devtools_port: DEFAULT_DEVTOOLS_PORT,
             cols: None,
             rows: None,
             ansi: false,
@@ -65,6 +71,25 @@ fn parse_args() -> Result<CliOptions, String> {
             }
             "--ansi" => {
                 opts.ansi = true;
+            }
+            "--devtools" => {
+                opts.devtools = true;
+            }
+            "--devtools-port" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--devtools-port requires a TCP port (0..65535)".to_owned())?;
+                opts.devtools_port = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid --devtools-port value '{raw}'"))?;
+                opts.devtools = true;
+            }
+            other if other.starts_with("--devtools=") => {
+                let raw = other.trim_start_matches("--devtools=");
+                opts.devtools_port = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid --devtools port value '{raw}'"))?;
+                opts.devtools = true;
             }
             "--route" => {
                 let raw = args
@@ -129,6 +154,8 @@ fn print_help() {
     println!("  --cols <N>        Viewport width for --dump mode (default: 120)");
     println!("  --rows <N>        Viewport height for --dump mode (default: 36)");
     println!("  --ansi            Emit ANSI TrueColor escape codes in --dump mode");
+    println!("  --devtools        Start local HTTP/JSON-RPC/MCP DevTools server on 127.0.0.1:9229");
+    println!("  --devtools-port N Start DevTools server on a specific port (0 for ephemeral)");
     println!("  --target <preset> Simulate target profile: desktop|narrow|ssh|mono|light");
     println!("  -h, --help        Print this help message");
     println!();
@@ -203,18 +230,35 @@ fn run_interactive(opts: &CliOptions) -> io::Result<()> {
         prev_hook(info);
     }));
 
+    // Probe terminal background via OSC-11 BEFORE entering alternate screen or enabling
+    // mouse capture so mouse movement or early input can never deadlock startup.
+    let (init_cols, init_rows) = crossterm::terminal::size().unwrap_or((120, 36));
+    let mut profile = opts.target.map_or_else(
+        || detect_terminal_profile(init_cols, init_rows, Duration::from_millis(50)),
+        TargetPreset::to_profile,
+    );
+
     let _guard = TerminalGuard;
     let mut terminal = TerminalGuard::enter()?;
     let size = terminal.size()?;
-
-    let mut profile = opts.target.map_or_else(
-        || detect_terminal_profile(size.width, size.height, Duration::from_millis(50)),
-        TargetPreset::to_profile,
-    );
     profile.cols = size.width;
     profile.rows = size.height;
 
-    let controller = ShowcaseController::with_route(profile, opts.route);
+    let mut controller = ShowcaseController::with_route(profile, opts.route);
+    // Enable live terminal escape emission for OSC-52 clipboard, BEL haptics, and OSC-9/777/99 notifications.
+    controller.engine.capabilities().set_live_stdout_emission(true);
+
+    if opts.devtools {
+        let dt_opts = FyreDevToolsOptions {
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            port: opts.devtools_port,
+            enable_mcp: true,
+            mcp_port: 0,
+        };
+        let _ = controller.engine.start_devtools(&dt_opts);
+    }
+
     if let Some(preset) = opts.target
         && let Ok(mut st) = controller.state.lock()
     {
@@ -228,12 +272,8 @@ fn run_interactive(opts: &CliOptions) -> io::Result<()> {
     loop {
         terminal.draw(|frame| app.draw(frame))?;
 
-        // Flush any OSC-52 clipboard sequence emitted by Source Inspector [Copy].
-        if let Some(osc52) = app.controller.last_clipboard_osc52.take() {
-            let mut out = io::stdout();
-            let _ = out.write_all(osc52.as_bytes());
-            let _ = out.flush();
-        }
+        // Clear cached OSC-52 sequence (already emitted live to stdout by Osc52ClipboardCapability).
+        let _ = app.controller.last_clipboard_osc52.take();
 
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
@@ -262,6 +302,7 @@ fn run_interactive(opts: &CliOptions) -> io::Result<()> {
         }
     }
 
+    app.controller.engine.stop_devtools();
     Ok(())
 }
 

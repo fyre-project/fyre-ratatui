@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -555,42 +555,116 @@ fn try_probe_osc11_tty(timeout: Duration) -> Option<FyreColorScheme> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return None;
     }
+    #[cfg(unix)]
+    {
+        try_probe_osc11_unix(timeout)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = timeout;
+        None
+    }
+}
+
+#[cfg(unix)]
+fn try_probe_osc11_unix(timeout: Duration) -> Option<FyreColorScheme> {
+    use std::os::unix::io::AsRawFd;
+
+    struct RawModeGuard(bool);
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = crossterm::terminal::disable_raw_mode();
+            }
+        }
+    }
+
+    struct NonBlockGuard {
+        fd: libc::c_int,
+        orig_flags: libc::c_int,
+    }
+    impl Drop for NonBlockGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the original file status flags on a live stdin descriptor.
+            unsafe {
+                let _ = libc::fcntl(self.fd, libc::F_SETFL, self.orig_flags);
+            }
+        }
+    }
+
     let was_raw = crossterm::terminal::is_raw_mode_enabled().unwrap_or(false);
     if !was_raw && crossterm::terminal::enable_raw_mode().is_err() {
         return None;
     }
+    let _raw_guard = RawModeGuard(!was_raw);
 
-    let result = (|| {
-        let mut stdout = io::stdout();
-        stdout.write_all(b"\x1b]11;?\x07").ok()?;
-        stdout.flush().ok()?;
+    let stdin = io::stdin();
+    let fd = stdin.as_raw_fd();
+    // SAFETY: `fd` is the live stdin file descriptor; `F_GETFL` takes no extra args.
+    let orig_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if orig_flags < 0 {
+        return None;
+    }
+    // SAFETY: Sets `O_NONBLOCK` on `fd`; restored unconditionally by `_nb_guard`.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK) } < 0 {
+        return None;
+    }
+    let _nb_guard = NonBlockGuard { fd, orig_flags };
 
-        let deadline = Instant::now() + timeout;
-        let mut collected = String::new();
-        while Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if !crossterm::event::poll(rem.min(Duration::from_millis(10))).ok()? {
+    let mut stdout = io::stdout();
+    stdout.write_all(b"\x1b]11;?\x07").ok()?;
+    stdout.flush().ok()?;
+
+    let deadline = Instant::now() + timeout;
+    let mut collected = String::new();
+    let mut buf = [0u8; 64];
+
+    while Instant::now() < deadline && collected.len() < 256 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let rem_ms = i32::try_from(rem.as_millis().max(1)).unwrap_or(i32::MAX);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `pollfd` struct for `poll(2)`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            // Read raw bytes if available on stdin without blocking past deadline.
-            let mut buf = [0u8; 64];
-            let mut stdin = io::stdin();
-            if let Ok(n) = stdin.read(&mut buf)
-                && n > 0
-            {
-                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if collected.contains('\x07') || collected.contains("\x1b\\") {
-                    break;
+            break;
+        }
+        if rc == 0 {
+            break;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            break;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            // SAFETY: `fd` has `O_NONBLOCK` set and `buf` is valid for `buf.len()` bytes.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+            if n > 0 {
+                #[allow(clippy::cast_sign_loss)]
+                let len = (n as usize).min(buf.len());
+                collected.push_str(&String::from_utf8_lossy(&buf[..len]));
+                if let Some(osc_start) = collected.find("\x1b]11;") {
+                    let tail = &collected[osc_start + 5..];
+                    if tail.contains('\x07') || tail.contains("\x1b\\") {
+                        break;
+                    }
                 }
+            } else if n == 0 {
+                break;
             } else {
+                let kind = io::Error::last_os_error().kind();
+                if matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
+                    continue;
+                }
                 break;
             }
         }
-        parse_osc11_rgb_response(&collected)
-    })();
-
-    if !was_raw {
-        let _ = crossterm::terminal::disable_raw_mode();
     }
-    result
+
+    parse_osc11_rgb_response(&collected)
 }

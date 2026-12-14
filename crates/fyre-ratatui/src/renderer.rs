@@ -23,12 +23,37 @@ use fyre_bridge::{
 };
 
 use crate::engine::FyreTabSession;
-use crate::media::{CachedImageEntry, render_image_alt_fallback, resolve_system_icon};
+use crate::media::{
+    CachedImageEntry, render_image_alt_fallback, render_image_loading_placeholder,
+    resolve_system_icon,
+};
 use crate::registry::SafeAttributes;
 use crate::store::{FyreAriaAttributes, FyreStore, StoredNode};
 use crate::style::{
     RatatuiBorderSpec, RatatuiPadding, RatatuiResolvedStyle, RatatuiSize, adapt_color, parse_color,
 };
+
+/// Node ID offset applied to VML §5 lifecycle overlay templates so overlay buttons
+/// participate in keyboard focus traversal without colliding with main DOM node IDs.
+pub const LIFECYCLE_NODE_ID_BASE: u64 = 0xFFFF_0000_0000_0000;
+
+/// Computes the terminal column display width of `s` (accounting for wide Unicode glyphs).
+#[must_use]
+pub fn display_width(s: &str) -> u16 {
+    u16::try_from(Line::from(s).width()).unwrap_or(u16::MAX)
+}
+
+/// Safely clamps `preferred` into `[min_pref, max_pref]` bounded above by `limit`,
+/// guaranteeing `min <= max` even on tiny terminals (e.g. `20x6`).
+#[must_use]
+fn bounded_span(preferred: u16, min_pref: u16, max_pref: u16, limit: u16) -> u16 {
+    if limit == 0 {
+        return 0;
+    }
+    let hi = max_pref.min(limit).max(1);
+    let lo = min_pref.min(hi);
+    preferred.clamp(lo, hi)
+}
 
 /// ASCII fallback border set used when `client_profile.unicode == false`.
 const ASCII_BORDER: border::Set = border::Set {
@@ -79,7 +104,10 @@ const KNOWN_TAGS: &[&str] = &[
     "TextInput",
     "Input",
     "TextField",
+    "TextArea",
     "SearchBar",
+    "Select",
+    "Option",
     "Checkbox",
     "Toggle",
     "Switch",
@@ -124,6 +152,8 @@ pub struct RenderContext {
     pub focus_order: Vec<FyreNodeId>,
     /// Clickable screen-space bounding boxes paired with their target [`FyreNodeId`].
     pub hit_rects: Vec<(Rect, FyreNodeId)>,
+    /// Separate `[-]` (`-1`) and `[+]` (`+1`) button hit boxes for `<Stepper>` controls.
+    pub stepper_hits: Vec<(Rect, FyreNodeId, i64)>,
     /// Screen-space bounding boxes for every rendered DOM element (synced into `GeometrySnapshot`).
     pub node_rects: Vec<(Rect, FyreNodeId)>,
     /// WAI-ARIA metadata captured from rendered elements in this frame.
@@ -132,10 +162,15 @@ pub struct RenderContext {
     pub aria_live_announcements: Vec<String>,
     /// Clickable local action buttons inside an active VML §5 lifecycle overlay (`retry`, `reload`, `back`).
     pub lifecycle_actions: Vec<(Rect, String)>,
+    /// Keyboard-focusable lifecycle overlay button IDs paired with their local action names.
+    pub lifecycle_focus_actions: Vec<(FyreNodeId, String)>,
     /// Screen-space hit rect for an active native dialog's OK/Submit button.
     pub dialog_ok_rect: Option<Rect>,
     /// Screen-space hit rect for an active native dialog's Cancel button.
     pub dialog_cancel_rect: Option<Rect>,
+    /// Whether any blocking modal overlay (`Modal`, `Sheet`, `FullScreenCover`, `LifecycleOverlay`,
+    /// `Dialog`, or `TuiFilePickerModal`) is active on top of the base document.
+    pub modal_active: bool,
     /// Applied vertical scroll offset for the rendered frame.
     pub scroll_offset: u16,
     /// Maximum valid vertical scroll offset for the rendered document.
@@ -153,15 +188,51 @@ impl RenderContext {
     pub fn clear(&mut self) {
         self.focus_order.clear();
         self.hit_rects.clear();
+        self.stepper_hits.clear();
         self.node_rects.clear();
         self.aria_nodes.clear();
         self.aria_live_announcements.clear();
         self.lifecycle_actions.clear();
+        self.lifecycle_focus_actions.clear();
         self.dialog_ok_rect = None;
         self.dialog_cancel_rect = None;
+        self.modal_active = false;
         self.max_scroll = 0;
         self.content_height = 0;
         self.diagnostics.clear();
+    }
+
+    /// Clears background interactive hit-testing and focus order when a modal overlay takes over.
+    fn suppress_background_interactions(&mut self) {
+        self.hit_rects.clear();
+        self.stepper_hits.clear();
+        self.focus_order.clear();
+        self.lifecycle_actions.clear();
+        self.lifecycle_focus_actions.clear();
+        self.dialog_ok_rect = None;
+        self.dialog_cancel_rect = None;
+        self.modal_active = true;
+    }
+
+    /// Returns `(node_id, delta)` if `(col, row)` hits a `<Stepper>` `[-]` (`-1`) or `[+]` (`+1`) button.
+    #[must_use]
+    pub fn hit_test_stepper(&self, col: u16, row: u16) -> Option<(FyreNodeId, i64)> {
+        for &(rect, id, delta) in self.stepper_hits.iter().rev() {
+            if rect_contains(rect, col, row) {
+                return Some((id, delta));
+            }
+        }
+        None
+    }
+
+    /// Returns the local lifecycle action (`"retry"`, `"reload"`, `"back"`) associated with a
+    /// keyboard-focused lifecycle overlay button [`FyreNodeId`], if any.
+    #[must_use]
+    pub fn lifecycle_action_for_node(&self, node_id: FyreNodeId) -> Option<&str> {
+        self.lifecycle_focus_actions
+            .iter()
+            .find(|(id, _)| *id == node_id)
+            .map(|(_, action)| action.as_str())
     }
 
     /// Returns the most recently rendered screen-space [`Rect`] for `node_id`, if any.
@@ -439,6 +510,13 @@ pub fn render_session_to_buffer(
                     ctx.hit_rects.push((screen_rect, id));
                 }
             }
+            for (rect, id, delta) in local_ctx.stepper_hits {
+                if let Some(screen_rect) =
+                    translate_virtual_rect(rect, area, content_w, view_top, view_bottom)
+                {
+                    ctx.stepper_hits.push((screen_rect, id, delta));
+                }
+            }
             for (rect, id) in local_ctx.node_rects {
                 if let Some(screen_rect) =
                     translate_virtual_rect(rect, area, content_w, view_top, view_bottom)
@@ -489,9 +567,17 @@ pub fn render_session_to_buffer(
         }
     }
 
-    // 5. Native Modal Dialog overlay (Alert / Confirm / Prompt) — highest app z-order.
+    // 5. Native Modal Dialog overlay (Alert / Confirm / Prompt).
     if let Some(ref dialog) = session.active_dialog {
         render_dialog_overlay(dialog, area, buf, session, palette, ctx);
+    }
+
+    // 5b. Interactive TUI File Picker modal (`fyre.filePicker`) — highest app modal z-order.
+    if let Some(picker_modal) = session.capabilities.active_file_picker_modal()
+        && picker_modal.open
+    {
+        ctx.suppress_background_interactions();
+        picker_modal.render(area, buf, palette.unicode);
     }
 
     // 6. Sync live rendered geometry, renderedText, scroll metrics, and viewport into Zig GeometrySnapshot.
@@ -751,6 +837,12 @@ impl RenderPass<'_> {
             "TextInput" | "Input" | "TextField" | "SearchBar" => {
                 self.render_text_input(&node, area, buf, &style);
             }
+            "TextArea" => {
+                self.render_text_area(&node, area, buf, &style);
+            }
+            "Select" => {
+                self.render_select(&node, area, buf, &style);
+            }
             "Checkbox" | "Toggle" | "Switch" => {
                 self.render_checkbox_toggle(&node, area, buf, &style);
             }
@@ -845,7 +937,7 @@ impl RenderPass<'_> {
             "Clear" => {
                 Clear.render(area, buf);
             }
-            "head" | "Cell" | "Bar" | "CanvasLine" | "CanvasRect" | "CanvasCircle"
+            "head" | "Cell" | "Bar" | "Option" | "CanvasLine" | "CanvasRect" | "CanvasCircle"
             | "CanvasWave" | "CanvasOrbit" => {}
 
             // Custom widget registry (panic + Result fault-isolated -> FYRE-VIEW-001) or unknown fallback
@@ -1223,11 +1315,12 @@ impl RenderPass<'_> {
             .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
 
         let width = usize::from(area.width);
-        let rendered = if label.is_empty() || width < label.len() + 6 {
+        let label_w = usize::from(display_width(&label));
+        let rendered = if label.is_empty() || width < label_w + 6 {
             std::iter::repeat_n(ch, width).collect::<String>()
         } else {
-            let side = (width.saturating_sub(label.len() + 2)) / 2;
-            let right = width.saturating_sub(side + label.len() + 2);
+            let side = (width.saturating_sub(label_w + 2)) / 2;
+            let right = width.saturating_sub(side + label_w + 2);
             format!(
                 "{} {} {}",
                 std::iter::repeat_n(ch, side).collect::<String>(),
@@ -1522,6 +1615,9 @@ impl RenderPass<'_> {
             return;
         };
         match self.session.image_cache.resolve(src) {
+            CachedImageEntry::Pending => {
+                render_image_loading_placeholder(inner, buf, alt, self.palette.muted_style());
+            }
             CachedImageEntry::Ready(bitmap) => {
                 bitmap.render_into(inner, buf, self.palette.depth, self.palette.unicode);
             }
@@ -1680,20 +1776,46 @@ impl RenderPass<'_> {
             _ => format!("{prefix}{label}  "),
         };
 
-        let pill_w = u16::try_from(pill.chars().count()).unwrap_or(area.width).min(area.width);
-        let hit_rect = Rect::new(area.x, area.y, pill_w.max(1), area.height.min(3));
+        let bordered = style.border.is_some_and(|b| b != RatatuiBorderSpec::None) && area.height >= 3;
+        let pill_w = display_width(&pill).min(area.width).max(1);
+        let draw_area = if bordered {
+            let box_w = match style.width {
+                Some(RatatuiSize::Fixed(w)) => w.min(area.width).max(1),
+                Some(RatatuiSize::Max(w)) => area.width.min(w).max(1),
+                _ => area.width,
+            };
+            let box_x = match style.align.unwrap_or(Alignment::Left) {
+                Alignment::Center => area.x.saturating_add(area.width.saturating_sub(box_w) / 2),
+                Alignment::Right => area.x.saturating_add(area.width.saturating_sub(box_w)),
+                Alignment::Left => area.x,
+            };
+            Rect::new(box_x, area.y, box_w, area.height)
+        } else {
+            area
+        };
+        let hit_rect = if bordered {
+            draw_area
+        } else {
+            let hit_x = match style.align.unwrap_or(Alignment::Left) {
+                Alignment::Center => area.x.saturating_add(area.width.saturating_sub(pill_w) / 2),
+                Alignment::Right => area.x.saturating_add(area.width.saturating_sub(pill_w)),
+                Alignment::Left => area.x,
+            };
+            Rect::new(hit_x, area.y, pill_w, 1)
+        };
 
         if !disabled {
             self.register_interactive(node.id, hit_rect);
         }
 
-        if style.border.is_some_and(|b| b != RatatuiBorderSpec::None) && area.height >= 3 {
-            let inner = self.apply_container_chrome(node, area, buf, style, true);
+        if bordered {
+            let inner = self.apply_container_chrome(node, draw_area, buf, style, true);
             Paragraph::new(Line::from(Span::styled(pill, btn_style)))
-                .alignment(Alignment::Center)
+                .alignment(style.align.unwrap_or(Alignment::Center))
                 .render(inner, buf);
         } else {
             Paragraph::new(Line::from(Span::styled(pill, btn_style)))
+                .alignment(style.align.unwrap_or(Alignment::Left))
                 .render(Rect::new(area.x, area.y, area.width, 1), buf);
         }
     }
@@ -1753,15 +1875,21 @@ impl RenderPass<'_> {
         };
 
         let cursor_glyph = if self.palette.unicode { "▏" } else { "_" };
+        let cursor_style = Style::default()
+            .fg(self.palette.accent)
+            .add_modifier(Modifier::BOLD);
+        let search_prefix = if node.tag == "SearchBar" {
+            Some(if self.palette.unicode { "🔍 " } else { "[?] " })
+        } else {
+            None
+        };
         let line = if display_val.is_empty() {
             let mut spans = Vec::new();
+            if let Some(pfx) = search_prefix {
+                spans.push(Span::styled(pfx, self.palette.muted_style()));
+            }
             if focused {
-                spans.push(Span::styled(
-                    cursor_glyph,
-                    Style::default()
-                        .fg(self.palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                spans.push(Span::styled(cursor_glyph, cursor_style));
             }
             spans.push(Span::styled(placeholder.to_owned(), self.palette.muted_style()));
             Line::from(spans)
@@ -1771,19 +1899,223 @@ impl RenderPass<'_> {
             } else {
                 self.palette.text_style()
             };
-            let mut spans = vec![Span::styled(display_val, text_style)];
+            let mut spans = Vec::new();
+            if let Some(pfx) = search_prefix {
+                spans.push(Span::styled(pfx, self.palette.muted_style()));
+            }
             if focused {
-                spans.push(Span::styled(
-                    cursor_glyph,
-                    Style::default()
-                        .fg(self.palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                let chars: Vec<char> = display_val.chars().collect();
+                let cursor_idx = self.session.text_cursor_for(node.id, chars.len());
+                let before: String = chars[..cursor_idx].iter().collect();
+                let after: String = chars[cursor_idx..].iter().collect();
+                if !before.is_empty() {
+                    spans.push(Span::styled(before, text_style));
+                }
+                spans.push(Span::styled(cursor_glyph, cursor_style));
+                if !after.is_empty() {
+                    spans.push(Span::styled(after, text_style));
+                }
+            } else {
+                spans.push(Span::styled(display_val, text_style));
             }
             Line::from(spans)
         };
 
         Paragraph::new(line).render(inner, buf);
+    }
+
+    fn render_text_area(
+        &mut self,
+        node: &StoredNode,
+        area: Rect,
+        buf: &mut Buffer,
+        style: &RatatuiResolvedStyle,
+    ) {
+        let disabled = node.is_disabled();
+        let focused = !disabled && self.is_focused(node);
+        if !disabled {
+            self.register_interactive(node.id, area);
+        }
+
+        let value = node
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::as_text)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                node.attr("value")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.store.text_content(node.id))
+            });
+        let placeholder = node
+            .attr("placeholder")
+            .or_else(|| node.attr("aria-label"))
+            .unwrap_or("");
+
+        let mut field_style = style.clone();
+        if field_style.title.is_none()
+            && let Some(lbl) = node.attr("label")
+        {
+            field_style.title = Some(lbl.to_owned());
+        }
+        if focused {
+            field_style.border_fg = Some(style.focus_border.unwrap_or(self.palette.accent));
+        }
+
+        let bordered = field_style.border != Some(RatatuiBorderSpec::None) && area.height >= 3;
+        let inner = if bordered {
+            self.apply_container_chrome(node, area, buf, &field_style, true)
+        } else {
+            area
+        };
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+
+        let cursor_glyph = if self.palette.unicode { "▏" } else { "_" };
+        let cursor_style = Style::default()
+            .fg(self.palette.accent)
+            .add_modifier(Modifier::BOLD);
+        let text_style = if disabled {
+            self.palette.muted_style()
+        } else {
+            self.palette.text_style()
+        };
+
+        let lines: Vec<Line<'static>> = if value.is_empty() {
+            let mut spans = Vec::new();
+            if focused {
+                spans.push(Span::styled(cursor_glyph, cursor_style));
+            }
+            spans.push(Span::styled(placeholder.to_owned(), self.palette.muted_style()));
+            vec![Line::from(spans)]
+        } else if focused {
+            let chars: Vec<char> = value.chars().collect();
+            let cursor_idx = self.session.text_cursor_for(node.id, chars.len());
+            let mut out_lines = Vec::new();
+            let mut cur_spans: Vec<Span<'static>> = Vec::new();
+            let mut seg = String::new();
+            for (idx, &ch) in chars.iter().enumerate() {
+                if idx == cursor_idx {
+                    if !seg.is_empty() {
+                        cur_spans.push(Span::styled(std::mem::take(&mut seg), text_style));
+                    }
+                    cur_spans.push(Span::styled(cursor_glyph, cursor_style));
+                }
+                if ch == '\n' {
+                    if !seg.is_empty() {
+                        cur_spans.push(Span::styled(std::mem::take(&mut seg), text_style));
+                    }
+                    out_lines.push(Line::from(std::mem::take(&mut cur_spans)));
+                } else {
+                    seg.push(ch);
+                }
+            }
+            if !seg.is_empty() {
+                cur_spans.push(Span::styled(seg, text_style));
+            }
+            if cursor_idx == chars.len() {
+                cur_spans.push(Span::styled(cursor_glyph, cursor_style));
+            }
+            out_lines.push(Line::from(cur_spans));
+            out_lines
+        } else {
+            value
+                .split('\n')
+                .map(|l| Line::from(Span::styled(l.to_owned(), text_style)))
+                .collect()
+        };
+
+        Paragraph::new(Text::from(lines))
+            .wrap(Wrap { trim: false })
+            .render(inner, buf);
+    }
+
+    fn render_select(
+        &mut self,
+        node: &StoredNode,
+        area: Rect,
+        buf: &mut Buffer,
+        style: &RatatuiResolvedStyle,
+    ) {
+        let disabled = node.is_disabled();
+        let focused = !disabled && self.is_focused(node);
+        let aria = node.aria_attributes();
+
+        let mut options: Vec<(String, String)> = Vec::new();
+        for &cid in &node.children {
+            if let Some(child) = self.store.node(cid)
+                && child.kind == FyreNodeKind::Element
+                && child.tag == "Option"
+            {
+                let text = self.store.text_content(child.id).trim().to_owned();
+                let val = child
+                    .attr("value")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| text.clone());
+                let lbl = if text.is_empty() { val.clone() } else { text };
+                options.push((val, lbl));
+            }
+        }
+        if options.is_empty()
+            && let Some(raw_opts) = node.attr("options")
+        {
+            for item in raw_opts.split(',') {
+                let t = item.trim();
+                if !t.is_empty() {
+                    options.push((t.to_owned(), t.to_owned()));
+                }
+            }
+        }
+
+        let selected_val = node
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::as_selection)
+            .filter(|s| !s.is_empty())
+            .or_else(|| node.attr("selected"))
+            .or_else(|| node.attr("value"))
+            .unwrap_or("");
+        let current_label = options
+            .iter()
+            .find(|(v, _)| v == selected_val)
+            .or_else(|| options.first())
+            .map(|(_, lbl)| lbl.as_str())
+            .unwrap_or("(none)");
+
+        let label = node.attr("label").or(aria.label.as_deref());
+        let chevron = if self.palette.unicode { "▾" } else { "v" };
+        let box_text = format!("[ {chevron} {current_label} ]");
+        let box_style = if disabled {
+            self.palette.muted_style()
+        } else if focused {
+            self.palette.focus_style()
+        } else {
+            let s = style.to_ratatui_style(false, self.palette.depth);
+            if s.fg.is_none() {
+                Style::default()
+                    .fg(self.palette.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                s
+            }
+        };
+
+        let mut spans = Vec::new();
+        let mut total_w = 0u16;
+        if let Some(lbl) = label {
+            let pfx = format!("{lbl}: ");
+            total_w = total_w.saturating_add(display_width(&pfx));
+            spans.push(Span::styled(pfx, self.palette.text_style()));
+        }
+        total_w = total_w.saturating_add(display_width(&box_text));
+        spans.push(Span::styled(box_text, box_style));
+
+        let hit_rect = Rect::new(area.x, area.y, total_w.min(area.width).max(1), 1);
+        if !disabled {
+            self.register_interactive(node.id, hit_rect);
+        }
+        Paragraph::new(Line::from(spans)).render(Rect::new(area.x, area.y, area.width, 1), buf);
     }
 
     fn render_checkbox_toggle(
@@ -2049,9 +2381,57 @@ impl RenderPass<'_> {
                 SafeAttributes::finite_f64(node, "value", 1.0, &mut self.ctx.diagnostics)
             });
         let label = node.attr("label").unwrap_or("Stepper");
-        let hit_rect = Rect::new(area.x, area.y, area.width, 1);
+        let dec_btn = "[-]";
+        let val_seg = format!("  {value:.0}  ");
+        let inc_btn = "[+]";
+
+        let dec_w = display_width(dec_btn);
+        let val_w = display_width(&val_seg);
+        let inc_w = display_width(inc_btn);
+        let controls_w = dec_w.saturating_add(val_w).saturating_add(inc_w);
+
+        // Ensure `[-] <value> [+]` always fits inside narrow containers by truncating the label if needed.
+        let raw_prefix = format!("{label}: ");
+        let max_prefix_w = area.width.saturating_sub(controls_w);
+        let prefix = if display_width(&raw_prefix) <= max_prefix_w {
+            raw_prefix
+        } else if max_prefix_w >= 3 {
+            let mut acc = String::new();
+            let budget = max_prefix_w.saturating_sub(2);
+            for ch in label.chars() {
+                let mut probe = acc.clone();
+                probe.push(ch);
+                if display_width(&probe) > budget {
+                    break;
+                }
+                acc.push(ch);
+            }
+            format!("{acc}: ")
+        } else {
+            String::new()
+        };
+
+        let prefix_w = display_width(&prefix);
+        let total_w = prefix_w.saturating_add(controls_w);
+
+        let hit_rect = Rect::new(area.x, area.y, total_w.min(area.width).max(1), 1);
         if !disabled {
             self.register_interactive(node.id, hit_rect);
+            let max_x = area.x.saturating_add(area.width);
+            let dec_x = area.x.saturating_add(prefix_w);
+            if dec_x < max_x {
+                let w = dec_w.min(max_x.saturating_sub(dec_x));
+                self.ctx
+                    .stepper_hits
+                    .push((Rect::new(dec_x, area.y, w, 1), node.id, -1));
+            }
+            let inc_x = dec_x.saturating_add(dec_w).saturating_add(val_w);
+            if inc_x < max_x {
+                let w = inc_w.min(max_x.saturating_sub(inc_x));
+                self.ctx
+                    .stepper_hits
+                    .push((Rect::new(inc_x, area.y, w, 1), node.id, 1));
+            }
         }
         let ctrl_style = if focused {
             self.palette.focus_style()
@@ -2061,17 +2441,17 @@ impl RenderPass<'_> {
                 .add_modifier(Modifier::BOLD)
         };
         let line = Line::from(vec![
-            Span::styled(format!("{label}: "), self.palette.text_style()),
-            Span::styled("[-] ", ctrl_style),
+            Span::styled(prefix, self.palette.text_style()),
+            Span::styled(dec_btn, ctrl_style),
             Span::styled(
-                format!(" {value:.0} "),
+                val_seg,
                 Style::default()
                     .fg(self.palette.fg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" [+]", ctrl_style),
+            Span::styled(inc_btn, ctrl_style),
         ]);
-        Paragraph::new(line).render(hit_rect, buf);
+        Paragraph::new(line).render(Rect::new(area.x, area.y, area.width, 1), buf);
     }
 
     fn render_tabs(
@@ -2113,7 +2493,7 @@ impl RenderPass<'_> {
                 .unwrap_or_else(|| self.store.text_content(tab.id).trim().to_owned());
 
             let text = format!(" {title} ");
-            let w = u16::try_from(text.chars().count()).unwrap_or(0);
+            let w = display_width(&text);
             if x >= max_x {
                 break;
             }
@@ -2178,7 +2558,7 @@ impl RenderPass<'_> {
             .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
         let icon = if self.palette.unicode { "↗ " } else { "-> " };
         let text = format!("{icon}{label}");
-        let w = u16::try_from(text.chars().count()).unwrap_or(area.width).min(area.width);
+        let w = display_width(&text).min(area.width);
         let rect = Rect::new(area.x, area.y, w.max(1), 1);
         self.register_interactive(node.id, rect);
 
@@ -2519,7 +2899,9 @@ impl RenderPass<'_> {
                 .attr("label")
                 .or(aria.label.as_deref())
                 .unwrap_or("Working...");
-            let track_w = usize::from(inner.width).saturating_sub(label.chars().count() + 4).clamp(6, 28);
+            let track_w = usize::from(inner.width)
+                .saturating_sub(usize::from(display_width(label)) + 4)
+                .clamp(6, 28);
             let seg = (track_w / 3).max(2);
             let pos = if self.palette.reduced_motion {
                 0
@@ -2553,7 +2935,7 @@ impl RenderPass<'_> {
             .or(aria.value_text)
             .unwrap_or_else(|| format!("{:.0}%", ratio * 100.0));
         let track_w = usize::from(inner.width)
-            .saturating_sub(label.chars().count() + 10)
+            .saturating_sub(usize::from(display_width(&label)) + 10)
             .clamp(8, 36);
         #[allow(
             clippy::cast_possible_truncation,
@@ -2692,7 +3074,7 @@ impl RenderPass<'_> {
     }
 
     fn render_canvas(
-        &self,
+        &mut self,
         node: &StoredNode,
         area: Rect,
         buf: &mut Buffer,
@@ -2703,10 +3085,8 @@ impl RenderPass<'_> {
             return;
         }
 
-        let x_bounds = parse_bounds(node.attr("xBounds").or_else(|| node.attr("x-bounds")))
-            .unwrap_or([-100.0, 100.0]);
-        let y_bounds = parse_bounds(node.attr("yBounds").or_else(|| node.attr("y-bounds")))
-            .unwrap_or([-50.0, 50.0]);
+        let x_bounds = parse_bounds(node, "xBounds", "x-bounds", [-100.0, 100.0], &mut self.ctx.diagnostics);
+        let y_bounds = parse_bounds(node, "yBounds", "y-bounds", [-50.0, 50.0], &mut self.ctx.diagnostics);
 
         let marker = if !self.palette.unicode {
             Marker::Dot
@@ -2724,12 +3104,23 @@ impl RenderPass<'_> {
             }
         };
 
-        let shapes: Vec<CanvasSpec> = node
+        let shape_nodes: Vec<StoredNode> = node
             .children
             .iter()
-            .filter_map(|&cid| self.store.node(cid))
+            .filter_map(|&cid| self.store.node(cid).cloned())
             .filter(|c| c.kind == FyreNodeKind::Element)
-            .filter_map(|c| parse_canvas_shape(c, self.palette, self.ctx.tick, x_bounds))
+            .collect();
+        let shapes: Vec<CanvasSpec> = shape_nodes
+            .iter()
+            .filter_map(|c| {
+                parse_canvas_shape(
+                    c,
+                    self.palette,
+                    self.ctx.tick,
+                    x_bounds,
+                    &mut self.ctx.diagnostics,
+                )
+            })
             .collect();
 
         let canvas = Canvas::default()
@@ -3009,7 +3400,7 @@ fn render_modal_overlay(
         style.bg = Some(palette.bg_elevated);
     }
 
-    let modal_w = (viewport.width.saturating_sub(6)).clamp(24, 64).min(viewport.width);
+    let modal_w = bounded_span(viewport.width.saturating_sub(6), 24, 64, viewport.width);
     let inner_w = modal_w.saturating_sub(4).max(1);
     let mut content_h = 0u16;
     for &cid in &node.children {
@@ -3017,13 +3408,16 @@ fn render_modal_overlay(
     }
     let gap = style.gap.unwrap_or(1);
     let child_count = u16::try_from(node.children.len()).unwrap_or(0);
+    let max_h = viewport.height.saturating_sub(2).max(1);
+    let min_h = 6u16.min(max_h);
     let total_h = content_h
         .saturating_add(gap.saturating_mul(child_count.saturating_sub(1)))
         .saturating_add(4)
-        .clamp(6, viewport.height.saturating_sub(2).max(1));
+        .clamp(min_h, max_h);
 
     let modal_rect = centered_rect(viewport, modal_w, total_h);
     Clear.render(modal_rect, buf);
+    ctx.suppress_background_interactions();
     ctx.node_rects.push((modal_rect, modal_id));
 
     let mut nested_modals = Vec::new();
@@ -3073,15 +3467,17 @@ fn render_sheet_overlay(
     }
 
     // Distinct bottom-anchored floating sheet (~65% height, inset horizontally, leaving parent header visible).
-    let sheet_w = viewport.width.saturating_sub(4).max(20).min(viewport.width);
-    let sheet_h = ((u32::from(viewport.height) * 65) / 100)
-        .clamp(6, u32::from(viewport.height.saturating_sub(2).max(1)));
-    let sheet_h = u16::try_from(sheet_h).unwrap_or(viewport.height);
+    let sheet_w = bounded_span(viewport.width.saturating_sub(4), 20, viewport.width, viewport.width);
+    let max_h = viewport.height.saturating_sub(2).max(1);
+    let min_h = 6u16.min(max_h);
+    let pref_h = u16::try_from((u32::from(viewport.height) * 65) / 100).unwrap_or(max_h);
+    let sheet_h = pref_h.clamp(min_h, max_h);
     let x = viewport.x + viewport.width.saturating_sub(sheet_w) / 2;
     let y = viewport.y + viewport.height.saturating_sub(sheet_h);
     let sheet_rect = Rect::new(x, y, sheet_w, sheet_h);
 
     Clear.render(sheet_rect, buf);
+    ctx.suppress_background_interactions();
     ctx.node_rects.push((sheet_rect, sheet_id));
 
     let gap = style.gap.unwrap_or(1);
@@ -3136,6 +3532,7 @@ fn render_fullscreen_cover_overlay(
 
     // Full-bleed cover clears and occupies the entire viewport.
     Clear.render(viewport, buf);
+    ctx.suppress_background_interactions();
     ctx.node_rects.push((viewport, cover_id));
 
     let gap = style.gap.unwrap_or(1);
@@ -3213,7 +3610,7 @@ fn render_node_highlight_overlay(
         .and_then(StoredNode::id_attr)
         .map_or_else(String::new, |id| format!("#{id}"));
     let badge = format!(" <{tag}{id_suffix}> {}x{} @({},{}) ", target.width, target.height, target.x, target.y);
-    let badge_w = u16::try_from(badge.chars().count()).unwrap_or(viewport.width).min(viewport.width);
+    let badge_w = display_width(&badge).min(viewport.width);
     let badge_y = if target.y > viewport.y {
         target.y - 1
     } else if target.y.saturating_add(target.height) < viewport.y.saturating_add(viewport.height) {
@@ -3236,7 +3633,7 @@ fn render_lifecycle_overlay(
     ctx: &mut RenderContext,
 ) {
     let mut tpl_store = FyreStore::new();
-    tpl_store.load_subtree(&tpl.root);
+    tpl_store.load_subtree_with_id_offset(&tpl.root, LIFECYCLE_NODE_ID_BASE);
 
     let tier_badge = match tier {
         FyreLifecycleTemplateTier::LiveHead => "Tier 1 · Live <head>",
@@ -3245,17 +3642,18 @@ fn render_lifecycle_overlay(
         FyreLifecycleTemplateTier::BuiltIn => "Tier 4 · Built-In",
     };
 
-    let overlay_w = (viewport.width.saturating_sub(4)).clamp(28, 66).min(viewport.width);
+    let overlay_w = bounded_span(viewport.width.saturating_sub(4), 28, 66, viewport.width);
     let inner_w = overlay_w.saturating_sub(4).max(1);
     let body_h = tpl_store
         .root_id()
         .map_or(4, |rid| measure_node_height(&tpl_store, rid, inner_w, session));
-    let overlay_h = body_h
-        .saturating_add(4)
-        .clamp(7, viewport.height.saturating_sub(2).max(1));
+    let max_h = viewport.height.saturating_sub(2).max(1);
+    let min_h = 7u16.min(max_h);
+    let overlay_h = body_h.saturating_add(4).clamp(min_h, max_h);
     let rect = centered_rect(viewport, overlay_w, overlay_h);
 
     Clear.render(rect, buf);
+    ctx.suppress_background_interactions();
 
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -3300,8 +3698,17 @@ fn render_lifecycle_overlay(
         pass.render_node(rid, inner, buf);
     }
 
-    // Expose any `<Button action="retry|reload|back">` hits as lifecycle actions.
+    // Expose lifecycle overlay buttons for BOTH keyboard focus (Tab + Enter) and mouse clicks!
+    for id in local_ctx.focus_order {
+        if !ctx.focus_order.contains(&id) {
+            ctx.focus_order.push(id);
+        }
+        if let Some(action) = tpl_store.node(id).and_then(|n| n.attr("action")) {
+            ctx.lifecycle_focus_actions.push((id, action.to_owned()));
+        }
+    }
     for (hit_rect, id) in local_ctx.hit_rects {
+        ctx.hit_rects.push((hit_rect, id));
         if let Some(action) = tpl_store.node(id).and_then(|n| n.attr("action")) {
             ctx.lifecycle_actions.push((hit_rect, action.to_owned()));
         }
@@ -3322,11 +3729,12 @@ fn render_dialog_overlay(
         FyreDialogKind::Prompt { message, .. } => ("Prompt", message.as_str(), true, true),
     };
 
-    let dlg_w = (viewport.width.saturating_sub(6)).clamp(28, 58).min(viewport.width);
-    let dlg_h = if has_input { 10 } else { 8 }.min(viewport.height);
+    let dlg_w = bounded_span(viewport.width.saturating_sub(6), 28, 58, viewport.width);
+    let dlg_h = if has_input { 10 } else { 8 }.min(viewport.height).max(1);
     let rect = centered_rect(viewport, dlg_w, dlg_h);
 
     Clear.render(rect, buf);
+    ctx.suppress_background_interactions();
 
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -3528,7 +3936,7 @@ fn measure_node_height(
                 "Block" | "Card" | "Panel" | "List" | "Table"
             ) || (matches!(
                 node.tag.as_str(),
-                "TextInput" | "Input" | "TextField" | "SearchBar"
+                "TextInput" | "Input" | "TextField" | "TextArea" | "SearchBar"
             ) && style.border != Some(RatatuiBorderSpec::None));
 
             let border_spec = style.border.unwrap_or(if default_bordered {
@@ -3684,15 +4092,20 @@ fn measure_node_height(
                     let hdr_h: u16 = if has_header { 2 } else { 0 };
                     hdr_h.saturating_add(u16::try_from(rows.max(1)).unwrap_or(1))
                 }
+                "TextArea" => node
+                    .attr("rows")
+                    .and_then(|s| s.trim().parse::<u16>().ok())
+                    .unwrap_or(4)
+                    .clamp(2, 24),
                 "AsyncImage" => 6,
                 "Sparkline" => 3,
                 "BarChart" => 7,
                 "Canvas" => 10,
                 "Spacer" | "Divider" | "Rule" | "Badge" | "Tag" | "StatusBadge" | "Image"
-                | "Button" | "TextInput" | "Input" | "TextField" | "SearchBar" | "Checkbox"
-                | "Toggle" | "Switch" | "RadioItem" | "Slider" | "Stepper" | "Tabs" | "Tab"
-                | "Link" | "Gauge" | "LineGauge" | "ProgressBar" | "ProgressView" | "Spinner"
-                | "PhaseAnimator" | "AnimatedCounter" | "Clear" => 1,
+                | "Button" | "TextInput" | "Input" | "TextField" | "SearchBar" | "Select"
+                | "Option" | "Checkbox" | "Toggle" | "Switch" | "RadioItem" | "Slider"
+                | "Stepper" | "Tabs" | "Tab" | "Link" | "Gauge" | "LineGauge" | "ProgressBar"
+                | "ProgressView" | "Spinner" | "PhaseAnimator" | "AnimatedCounter" | "Clear" => 1,
                 _ => 1,
             };
 
@@ -3743,7 +4156,7 @@ fn measure_inline_width(
         .attr("label")
         .map(str::to_owned)
         .unwrap_or_else(|| store.text_content(node_id).trim().to_owned());
-    let base = u16::try_from(raw.chars().count()).unwrap_or(12);
+    let base = display_width(&raw);
     match node.tag.as_str() {
         "Button" => base.saturating_add(5),
         "Badge" | "Tag" => base.saturating_add(2),
@@ -3752,6 +4165,7 @@ fn measure_inline_width(
         "Link" => base.saturating_add(3),
         "Checkbox" | "RadioItem" => base.saturating_add(5),
         "Toggle" | "Switch" => base.saturating_add(7),
+        "Select" => base.saturating_add(8),
         "Spinner" => base.saturating_add(3),
         _ => base.max(4),
     }
@@ -3761,11 +4175,11 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
     let w = usize::from(width.max(1));
     let mut lines = 0usize;
     for raw_line in text.split('\n') {
-        let chars = raw_line.chars().count();
-        if chars == 0 {
+        let cols = usize::from(display_width(raw_line));
+        if cols == 0 {
             lines += 1;
         } else {
-            lines += chars.div_ceil(w);
+            lines += cols.div_ceil(w);
         }
     }
     u16::try_from(lines.max(1)).unwrap_or(1)
@@ -4112,9 +4526,39 @@ enum CanvasSpec {
     },
 }
 
-fn parse_bounds(raw: Option<&str>) -> Option<[f64; 2]> {
-    let (a, b) = raw?.split_once(',')?;
-    Some([a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?])
+fn parse_bounds(
+    node: &StoredNode,
+    primary_attr: &str,
+    alt_attr: &str,
+    default: [f64; 2],
+    diagnostics: &mut Vec<FyreDiagnostic>,
+) -> [f64; 2] {
+    let Some((attr_name, raw)) = node
+        .attr(primary_attr)
+        .map(|v| (primary_attr, v))
+        .or_else(|| node.attr(alt_attr).map(|v| (alt_attr, v)))
+    else {
+        return default;
+    };
+    if let Some((a, b)) = raw.split_once(',')
+        && let (Ok(min), Ok(max)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
+        && min.is_finite()
+        && max.is_finite()
+        && min < max
+    {
+        return [min, max];
+    }
+    diagnostics.push(
+        FyreDiagnostic::warning(
+            diag_codes::ATTR_SANITIZED,
+            format!(
+                "Sanitized invalid canvas bounds {attr_name}=\"{raw}\" on <{}> (using {:?}).",
+                node.tag, default
+            ),
+        )
+        .with_node(node.id),
+    );
+    default
 }
 
 fn parse_canvas_shape(
@@ -4122,43 +4566,39 @@ fn parse_canvas_shape(
     palette: ThemePalette,
     tick: u64,
     x_bounds: [f64; 2],
+    diagnostics: &mut Vec<FyreDiagnostic>,
 ) -> Option<CanvasSpec> {
     let color = node
         .attr("color")
         .and_then(parse_color)
         .map(|c| adapt_color(c, palette.depth))
         .unwrap_or(palette.accent);
-    let num = |k: &str, default: f64| -> f64 {
-        node.attr(k)
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(default)
-    };
 
     match node.tag.as_str() {
         "CanvasLine" => Some(CanvasSpec::Line {
-            x1: num("x1", -50.0),
-            y1: num("y1", 0.0),
-            x2: num("x2", 50.0),
-            y2: num("y2", 0.0),
+            x1: SafeAttributes::finite_f64(node, "x1", -50.0, diagnostics),
+            y1: SafeAttributes::finite_f64(node, "y1", 0.0, diagnostics),
+            x2: SafeAttributes::finite_f64(node, "x2", 50.0, diagnostics),
+            y2: SafeAttributes::finite_f64(node, "y2", 0.0, diagnostics),
             color,
         }),
         "CanvasRect" => Some(CanvasSpec::Rect {
-            x: num("x", -20.0),
-            y: num("y", -15.0),
-            width: num("width", 40.0),
-            height: num("height", 30.0),
+            x: SafeAttributes::finite_f64(node, "x", -20.0, diagnostics),
+            y: SafeAttributes::finite_f64(node, "y", -15.0, diagnostics),
+            width: SafeAttributes::non_negative_f64(node, "width", 40.0, diagnostics),
+            height: SafeAttributes::non_negative_f64(node, "height", 30.0, diagnostics),
             color,
         }),
         "CanvasCircle" => Some(CanvasSpec::Circle {
-            x: num("x", 0.0),
-            y: num("y", 0.0),
-            radius: num("radius", 25.0),
+            x: SafeAttributes::finite_f64(node, "x", 0.0, diagnostics),
+            y: SafeAttributes::finite_f64(node, "y", 0.0, diagnostics),
+            radius: SafeAttributes::non_negative_f64(node, "radius", 25.0, diagnostics),
             color,
         }),
         "CanvasWave" => {
-            let amp = num("amplitude", 32.0);
-            let freq = num("frequency", 0.06);
-            let base_phase = num("phase", 0.0);
+            let amp = SafeAttributes::finite_f64(node, "amplitude", 32.0, diagnostics);
+            let freq = SafeAttributes::finite_f64(node, "frequency", 0.06, diagnostics);
+            let base_phase = SafeAttributes::finite_f64(node, "phase", 0.0, diagnostics);
             let animate = node
                 .attr("animate")
                 .is_some_and(vml_parser::parse_bool_attr)
@@ -4177,15 +4617,17 @@ fn parse_canvas_shape(
                 let t = i as f64 / steps as f64;
                 let x = x_bounds[0] + t * span;
                 let y = amp * (x * freq + phase).sin();
-                coords.push((x, y));
+                if x.is_finite() && y.is_finite() {
+                    coords.push((x, y));
+                }
             }
             Some(CanvasSpec::Points { coords, color })
         }
         "CanvasOrbit" => {
-            let cx = num("cx", 0.0);
-            let cy = num("cy", 0.0);
-            let rx = num("rx", 55.0);
-            let ry = num("ry", 32.0);
+            let cx = SafeAttributes::finite_f64(node, "cx", 0.0, diagnostics);
+            let cy = SafeAttributes::finite_f64(node, "cy", 0.0, diagnostics);
+            let rx = SafeAttributes::non_negative_f64(node, "rx", 55.0, diagnostics);
+            let ry = SafeAttributes::non_negative_f64(node, "ry", 32.0, diagnostics);
             let animate = node
                 .attr("animate")
                 .map(vml_parser::parse_bool_attr)
@@ -4197,7 +4639,11 @@ fn parse_canvas_shape(
             for i in 0..24 {
                 #[allow(clippy::cast_precision_loss)]
                 let angle = head - (i as f64) * 0.14;
-                coords.push((cx + rx * angle.cos(), cy + ry * angle.sin()));
+                let x = cx + rx * angle.cos();
+                let y = cy + ry * angle.sin();
+                if x.is_finite() && y.is_finite() {
+                    coords.push((x, y));
+                }
             }
             Some(CanvasSpec::Points { coords, color })
         }

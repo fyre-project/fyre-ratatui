@@ -3,7 +3,7 @@
 
 use fyre_bridge::{FyreColorDepth, FyreColorScheme, VML_MEDIA_TYPE};
 use fyre_ratatui::{
-    adapt_color, buffer_to_ansi, buffer_to_string, centered_rect, render_session,
+    adapt_color, buffer_to_ansi, buffer_to_string, centered_rect, display_width, render_session,
 };
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -275,12 +275,14 @@ impl ShowcaseApp {
         let counter_str = format!("[{idx:02}/{total:02}] ");
         let active_str = format!(" {} ", route.short_label());
 
-        let prev_x = area.x
-            .saturating_add(u16::try_from(brand.chars().count() + counter_str.chars().count()).unwrap_or(0));
-        let left_w = u16::try_from(left_arrow.chars().count()).unwrap_or(2);
-        let active_w = u16::try_from(active_str.chars().count()).unwrap_or(4);
+        let prev_x = area
+            .x
+            .saturating_add(display_width(brand))
+            .saturating_add(display_width(&counter_str));
+        let left_w = display_width(left_arrow);
+        let active_w = display_width(&active_str);
         let next_x = prev_x.saturating_add(left_w).saturating_add(active_w);
-        let right_w = u16::try_from(right_arrow.chars().count()).unwrap_or(2);
+        let right_w = display_width(right_arrow);
 
         if prev_x < area.x.saturating_add(area.width) {
             self.controller.compact_prev_hit = Some(Rect::new(
@@ -368,8 +370,8 @@ impl ShowcaseApp {
 
         let preset_pill = format!(" [{preset_short}] ");
         let insp_pill = if self.controller.inspector_open { " [i*] " } else { " [i] " };
-        let preset_w = u16::try_from(preset_pill.chars().count()).unwrap_or(10);
-        let insp_w = u16::try_from(insp_pill.chars().count()).unwrap_or(5);
+        let preset_w = display_width(&preset_pill);
+        let insp_w = display_width(insp_pill);
         let pills_w = preset_w.saturating_add(1).saturating_add(insp_w);
 
         let pill_style = Style::default()
@@ -472,13 +474,22 @@ impl ShowcaseApp {
         } else {
             area
         };
+        let tab_id = self.controller.tab_id;
         let session = self
             .controller
             .engine
-            .session(self.controller.tab_id)
-            .expect("showcase tab exists")
-            .clone();
-        render_session(frame, inner, &session, &mut self.controller.render_ctx);
+            .session(tab_id)
+            .expect("showcase tab exists");
+        render_session(frame, inner, session, &mut self.controller.render_ctx);
+        // If a modal/sheet/lifecycle overlay became active, prevent stale background focus.
+        if self.controller.render_ctx.modal_active {
+            let order = &self.controller.render_ctx.focus_order;
+            let cur_focus = self.controller.session().focused_node;
+            if cur_focus.is_none_or(|fid| !order.contains(&fid)) {
+                let first = order.first().copied();
+                self.controller.session_mut().focused_node = first;
+            }
+        }
         // Sync ARIA live region announcement immediately so footer displays it on frame 1.
         self.controller.session_mut().aria_live_announcement = self
             .controller
@@ -493,12 +504,10 @@ impl ShowcaseApp {
             .render_ctx
             .max_scroll
             .saturating_sub(self.controller.render_ctx.scroll_offset);
-        if remaining > 0 && area.height >= 2 && area.width >= 20 {
+        if remaining > 0 && !self.controller.render_ctx.modal_active && area.height >= 2 && area.width >= 20 {
             let arrow = if theme.unicode { "↓" } else { "v" };
             let cue = format!(" {arrow} {remaining} more lines ");
-            let cue_w = u16::try_from(cue.chars().count())
-                .unwrap_or(16)
-                .min(area.width.saturating_sub(2));
+            let cue_w = display_width(&cue).min(area.width.saturating_sub(2));
             let cue_rect = Rect::new(
                 area.x + area.width.saturating_sub(cue_w + 2),
                 area.y + area.height - 1,
@@ -586,18 +595,44 @@ impl ShowcaseApp {
                 Span::styled("Quit", lbl_style),
             ]
         };
-        let line = Line::from(spans);
-
         let mut footer_style = Style::default();
-        if theme.bg_bar != Color::Reset {
-            footer_style = footer_style.bg(theme.bg_bar);
-        }
+        let line = if self.controller.haptics_flash_ticks > 0 {
+            let flash_style = if theme.depth == FyreColorDepth::Mono {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(adapt_color(Color::Rgb(15, 23, 42), theme.depth))
+                    .bg(theme.warning)
+                    .add_modifier(Modifier::BOLD)
+            };
+            footer_style = flash_style;
+            let mut flash_spans = vec![Span::styled(" [BELL] ", flash_style)];
+            flash_spans.extend(spans);
+            Line::from(flash_spans)
+        } else {
+            if theme.bg_bar != Color::Reset {
+                footer_style = footer_style.bg(theme.bg_bar);
+            }
+            Line::from(spans)
+        };
         frame.render_widget(Paragraph::new(line).style(footer_style), area);
     }
 
     fn draw_source_inspector(&mut self, frame: &mut Frame<'_>, viewport: Rect, theme: ShellTheme) {
-        let w = viewport.width.saturating_sub(6).clamp(32, 98).min(viewport.width);
-        let h = viewport.height.saturating_sub(4).clamp(10, 30).min(viewport.height);
+        let max_w = viewport.width.saturating_sub(2).clamp(1, 98);
+        let min_w = 24u16.min(max_w);
+        let w = viewport
+            .width
+            .saturating_sub(6)
+            .clamp(min_w, max_w)
+            .min(viewport.width);
+        let max_h = viewport.height.saturating_sub(2).clamp(1, 30);
+        let min_h = 8u16.min(max_h);
+        let h = viewport
+            .height
+            .saturating_sub(4)
+            .clamp(min_h, max_h)
+            .min(viewport.height);
         let rect = centered_rect(viewport, w, h);
 
         frame.render_widget(Clear, rect);
@@ -630,20 +665,59 @@ impl ShowcaseApp {
             .constraints([Constraint::Length(2), Constraint::Min(1)])
             .split(inner);
 
-        // Render clickable Inspector tab pills + OSC-52 [Copy] + [×] close button.
-        let tabs: [(InspectorTab, &str); 3] = [
+        let copy_label = if self.controller.inspector_copied_ticks > 0 {
+            " [Copied!] "
+        } else {
+            " [Copy] "
+        };
+        let close_label = if theme.unicode { " [×] " } else { " [X] " };
+        let copy_w = display_width(copy_label);
+        let close_w = display_width(close_label);
+        let right_needed = copy_w.saturating_add(1).saturating_add(close_w);
+
+        let full_tabs: [(InspectorTab, &str); 3] = [
             (InspectorTab::Vml, " [1] VML "),
             (InspectorTab::RatatuiVss, " [2] ratatui.vss "),
             (InspectorTab::TokensVss, " [3] tokens.vss "),
         ];
-        let mut cursor_x = chunks[0].x;
+        let compact_tabs: [(InspectorTab, &str); 3] = [
+            (InspectorTab::Vml, " [1] VML "),
+            (InspectorTab::RatatuiVss, " [2] VSS "),
+            (InspectorTab::TokensVss, " [3] Tok "),
+        ];
+        let tabs_width = |list: &[(InspectorTab, &str); 3]| -> u16 {
+            list.iter()
+                .map(|(_, l)| display_width(l))
+                .sum::<u16>()
+                .saturating_add(2)
+        };
+        let full_w = tabs_width(&full_tabs);
+        let compact_w = tabs_width(&compact_tabs);
+
+        let (tabs, actions_on_second_row) =
+            if chunks[0].width >= full_w.saturating_add(1).saturating_add(right_needed) {
+                (full_tabs, false)
+            } else if chunks[0].width >= compact_w.saturating_add(1).saturating_add(right_needed) {
+                (compact_tabs, false)
+            } else {
+                (compact_tabs, chunks[0].height >= 2)
+            };
+
         let max_x = chunks[0].x.saturating_add(chunks[0].width);
+        let tabs_limit_x = if !actions_on_second_row && chunks[0].width >= right_needed {
+            max_x.saturating_sub(right_needed.saturating_add(1))
+        } else {
+            max_x
+        };
+
+        // Render clickable Inspector tab pills without overlapping right-aligned actions.
+        let mut cursor_x = chunks[0].x;
         for (tab, label) in tabs {
-            let tw = u16::try_from(label.chars().count()).unwrap_or(10);
-            if cursor_x >= max_x {
+            let tw = display_width(label);
+            if cursor_x >= tabs_limit_x {
                 break;
             }
-            let draw_w = tw.min(max_x.saturating_sub(cursor_x));
+            let draw_w = tw.min(tabs_limit_x.saturating_sub(cursor_x));
             let pill_rect = Rect::new(cursor_x, chunks[0].y, draw_w, 1);
             let style = if self.controller.inspector_tab == tab {
                 theme.active_pill_style()
@@ -655,20 +729,16 @@ impl ShowcaseApp {
             cursor_x = cursor_x.saturating_add(draw_w).saturating_add(1);
         }
 
-        let copy_label = if self.controller.inspector_copied_ticks > 0 {
-            " [Copied!] "
+        let actions_y = if actions_on_second_row {
+            chunks[0].y.saturating_add(1)
         } else {
-            " [Copy] "
+            chunks[0].y
         };
-        let close_label = if theme.unicode { " [×] " } else { " [X] " };
-        let copy_w = u16::try_from(copy_label.chars().count()).unwrap_or(8);
-        let close_w = u16::try_from(close_label.chars().count()).unwrap_or(5);
-        let right_needed = copy_w.saturating_add(1).saturating_add(close_w);
         if chunks[0].width >= right_needed {
             let copy_x = max_x.saturating_sub(right_needed);
             let close_x = max_x.saturating_sub(close_w);
-            let copy_rect = Rect::new(copy_x, chunks[0].y, copy_w, 1);
-            let close_rect = Rect::new(close_x, chunks[0].y, close_w, 1);
+            let copy_rect = Rect::new(copy_x, actions_y, copy_w, 1);
+            let close_rect = Rect::new(close_x, actions_y, close_w, 1);
             let copy_style = if self.controller.inspector_copied_ticks > 0 {
                 Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
             } else {

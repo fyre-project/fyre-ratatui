@@ -1,11 +1,14 @@
 //! Terminal media renderer (`<AsyncImage>` half-block `▀`/`▄` truecolor + ASCII fallback,
-//! bounded LRU image cache, data URI & local HTTP fetcher) and `<Image systemName="...">`
-//! Unicode/ASCII icon fallback table.
+//! bounded LRU image cache, non-blocking background HTTP fetcher, pure-Rust PNG/BMP/PPM decoder)
+//! and `<Image systemName="...">` Unicode/ASCII icon fallback table.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use fyre_bridge::FyreColorDepth;
@@ -21,6 +24,10 @@ use crate::style::adapt_color;
 pub const MAX_CACHED_IMAGES: usize = 64;
 /// Maximum total decoded pixel bytes retained across [`FyreImageCache`] (4 MiB).
 pub const MAX_CACHED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum PNG decompressed scanline payload (16 MiB) to guard against decompression bombs.
+const MAX_PNG_RAW_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum PNG width/height dimension supported in terminal rendering.
+const MAX_PNG_DIM: u32 = 2048;
 
 /// Decoded RGBA bitmap suitable for half-block (`▀`/`▄`) or ASCII terminal rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,8 +151,22 @@ impl FyreImageBitmap {
 /// Cached fetch outcome for an `<AsyncImage src="...">`.
 #[derive(Debug, Clone)]
 pub enum CachedImageEntry {
+    /// Background worker is currently fetching/decoding this remote URL (non-blocking).
+    Pending,
+    /// Decoded RGBA bitmap ready for rendering.
     Ready(FyreImageBitmap),
+    /// Fetch or decode failed with a descriptive reason.
     Failed(String),
+}
+
+impl CachedImageEntry {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Pending => 0,
+            Self::Ready(bmp) => bmp.byte_len(),
+            Self::Failed(s) => s.len(),
+        }
+    }
 }
 
 struct ImageCacheInner {
@@ -154,6 +175,7 @@ struct ImageCacheInner {
     total_bytes: usize,
     entries: HashMap<String, CachedImageEntry>,
     order: VecDeque<String>,
+    in_flight: HashSet<String>,
 }
 
 impl ImageCacheInner {
@@ -164,6 +186,7 @@ impl ImageCacheInner {
             total_bytes: 0,
             entries: HashMap::new(),
             order: VecDeque::new(),
+            in_flight: HashSet::new(),
         }
     }
 
@@ -177,16 +200,9 @@ impl ImageCacheInner {
     }
 
     fn insert(&mut self, key: String, val: CachedImageEntry) {
-        let entry_bytes = match &val {
-            CachedImageEntry::Ready(bmp) => bmp.byte_len(),
-            CachedImageEntry::Failed(s) => s.len(),
-        };
+        let entry_bytes = val.byte_len();
         if let Some(old) = self.entries.remove(&key) {
-            let old_bytes = match old {
-                CachedImageEntry::Ready(bmp) => bmp.byte_len(),
-                CachedImageEntry::Failed(s) => s.len(),
-            };
-            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_len());
             if let Some(pos) = self.order.iter().position(|k| k == &key) {
                 self.order.remove(pos);
             }
@@ -198,11 +214,8 @@ impl ImageCacheInner {
             if let Some(oldest) = self.order.pop_front()
                 && let Some(evicted) = self.entries.remove(&oldest)
             {
-                let eb = match evicted {
-                    CachedImageEntry::Ready(bmp) => bmp.byte_len(),
-                    CachedImageEntry::Failed(s) => s.len(),
-                };
-                self.total_bytes = self.total_bytes.saturating_sub(eb);
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_len());
+                self.in_flight.remove(&oldest);
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
@@ -213,15 +226,18 @@ impl ImageCacheInner {
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.in_flight.clear();
         self.total_bytes = 0;
     }
 }
 
 /// Thread-safe bounded LRU image cache supporting `data:` URIs, procedural `fyre://sample/*`
-/// assets, and local `http://` fetches.
+/// assets, and non-blocking background `http://` fetches (PNG, BMP, PPM P3/P6, `fyre+rgba`).
 #[derive(Clone)]
 pub struct FyreImageCache {
     inner: Arc<Mutex<ImageCacheInner>>,
+    revision: Arc<AtomicU64>,
+    worker_tx: Arc<Mutex<Option<Sender<String>>>>,
 }
 
 impl std::fmt::Debug for FyreImageCache {
@@ -229,6 +245,7 @@ impl std::fmt::Debug for FyreImageCache {
         f.debug_struct("FyreImageCache")
             .field("len", &self.len())
             .field("bytes", &self.byte_len())
+            .field("revision", &self.revision())
             .finish()
     }
 }
@@ -249,33 +266,144 @@ impl FyreImageCache {
     /// Creates a cache with explicit entry and byte limits.
     #[must_use]
     pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
-        Self { inner: Arc::new(Mutex::new(ImageCacheInner::new(max_entries, max_bytes))) }
+        Self {
+            inner: Arc::new(Mutex::new(ImageCacheInner::new(max_entries, max_bytes))),
+            revision: Arc::new(AtomicU64::new(0)),
+            worker_tx: Arc::new(Mutex::new(None)),
+        }
     }
 
     /// Inserts a pre-decoded bitmap under `src` (useful for tests or app-bundled assets).
     pub fn insert_bitmap(&self, src: impl Into<String>, bitmap: FyreImageBitmap) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.insert(src.into(), CachedImageEntry::Ready(bitmap));
+            let key = src.into();
+            guard.in_flight.remove(&key);
+            guard.insert(key, CachedImageEntry::Ready(bitmap));
+            self.revision.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    /// Resolves `src` from cache, or decodes/fetches and caches it on miss.
+    /// Returns a monotonic counter incremented whenever a background image load finishes.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    /// Resolves `src` without blocking the UI draw thread.
+    ///
+    /// - `fyre://sample/*` and `data:*` URIs decode immediately.
+    /// - `http://` URLs return [`CachedImageEntry::Pending`] immediately on miss and fetch
+    ///   asynchronously on a background worker thread, bumping [`Self::revision()`] when ready.
+    /// - Unsupported schemes (e.g. `https://` without TLS or `ftp://`) return a descriptive
+    ///   [`CachedImageEntry::Failed`] immediately without blocking.
     #[must_use]
     pub fn resolve(&self, src: &str) -> CachedImageEntry {
+        let trimmed = src.trim();
+        if trimmed.is_empty() {
+            return CachedImageEntry::Failed("empty image src".to_owned());
+        }
+
         if let Ok(mut guard) = self.inner.lock()
-            && let Some(hit) = guard.get(src)
+            && let Some(hit) = guard.get(trimmed)
         {
             return hit;
         }
 
-        let loaded = match load_image_from_src(src) {
-            Ok(bmp) => CachedImageEntry::Ready(bmp),
-            Err(err) => CachedImageEntry::Failed(err),
-        };
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.insert(src.to_owned(), loaded.clone());
+        // Fast synchronous local sources (`fyre://sample/*` and `data:*`).
+        if let Some(rest) = trimmed.strip_prefix("fyre://sample/") {
+            let entry = CachedImageEntry::Ready(generate_sample_bitmap(rest));
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.insert(trimmed.to_owned(), entry.clone());
+            }
+            return entry;
         }
-        loaded
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            let entry = match decode_data_uri(rest) {
+                Ok(bmp) => CachedImageEntry::Ready(bmp),
+                Err(err) => CachedImageEntry::Failed(err),
+            };
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.insert(trimmed.to_owned(), entry.clone());
+            }
+            return entry;
+        }
+
+        // Remote `http://` URLs MUST NEVER block `terminal.draw()` — enqueue onto background worker!
+        if trimmed.starts_with("http://") {
+            let should_enqueue = if let Ok(mut guard) = self.inner.lock() {
+                if let Some(hit) = guard.get(trimmed) {
+                    return hit;
+                }
+                guard.insert(trimmed.to_owned(), CachedImageEntry::Pending);
+                guard.in_flight.insert(trimmed.to_owned())
+            } else {
+                false
+            };
+            if should_enqueue {
+                self.enqueue_http_fetch(trimmed.to_owned());
+            }
+            return CachedImageEntry::Pending;
+        }
+
+        // Clear descriptive error for unsupported schemes (including `https://` when TLS is absent).
+        let err = if trimmed.starts_with("https://") {
+            format!(
+                "unsupported scheme 'https://' in built-in std image fetcher (use http://, data:, or fyre://sample/): '{trimmed}'"
+            )
+        } else {
+            format!(
+                "unsupported image URL scheme in '{trimmed}' (supported: http://, data:, fyre://sample/)"
+            )
+        };
+        let entry = CachedImageEntry::Failed(err);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.insert(trimmed.to_owned(), entry.clone());
+        }
+        entry
+    }
+
+    fn enqueue_http_fetch(&self, url: String) {
+        let tx = {
+            let Ok(mut slot) = self.worker_tx.lock() else {
+                return;
+            };
+            if let Some(ref existing) = *slot {
+                existing.clone()
+            } else {
+                let (tx, rx) = mpsc::channel::<String>();
+                let inner = Arc::clone(&self.inner);
+                let rev = Arc::clone(&self.revision);
+                let _ = thread::Builder::new()
+                    .name("fyre-ratatui-image-worker".to_owned())
+                    .spawn(move || {
+                        while let Ok(target_url) = rx.recv() {
+                            let outcome = match http_get_bytes(&target_url, Duration::from_secs(2))
+                                .and_then(|bytes| decode_image_bytes(&bytes))
+                            {
+                                Ok(bmp) => CachedImageEntry::Ready(bmp),
+                                Err(err) => CachedImageEntry::Failed(err),
+                            };
+                            if let Ok(mut guard) = inner.lock() {
+                                guard.in_flight.remove(&target_url);
+                                guard.insert(target_url, outcome);
+                            }
+                            rev.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                *slot = Some(tx.clone());
+                tx
+            }
+        };
+        if tx.send(url.clone()).is_err()
+            && let Ok(mut guard) = self.inner.lock()
+        {
+            guard.in_flight.remove(&url);
+            guard.insert(
+                url,
+                CachedImageEntry::Failed("background image worker unavailable".to_owned()),
+            );
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Returns the number of cached entries.
@@ -304,24 +432,6 @@ impl FyreImageCache {
     }
 }
 
-fn load_image_from_src(src: &str) -> Result<FyreImageBitmap, String> {
-    let trimmed = src.trim();
-    if trimmed.is_empty() {
-        return Err("empty image src".to_owned());
-    }
-    if let Some(rest) = trimmed.strip_prefix("fyre://sample/") {
-        return Ok(generate_sample_bitmap(rest));
-    }
-    if let Some(rest) = trimmed.strip_prefix("data:") {
-        return decode_data_uri(rest);
-    }
-    if trimmed.starts_with("http://") {
-        let bytes = http_get_bytes(trimmed, Duration::from_millis(300))?;
-        return decode_image_bytes(&bytes);
-    }
-    Err(format!("unsupported or offline image URL '{trimmed}'"))
-}
-
 fn decode_data_uri(rest: &str) -> Result<FyreImageBitmap, String> {
     let (meta, data_part) = rest
         .split_once(',')
@@ -338,15 +448,652 @@ fn decode_data_uri(rest: &str) -> Result<FyreImageBitmap, String> {
     decode_image_bytes(&raw_bytes)
 }
 
-/// Decodes a raw BMP, Netpbm PPM (`P3`/`P6`), or `fyre+rgba` byte stream into [`FyreImageBitmap`].
+/// Decodes a raw PNG, BMP, Netpbm PPM (`P3`/`P6`), or `fyre+rgba` byte stream into [`FyreImageBitmap`].
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<FyreImageBitmap, String> {
+    if bytes.len() >= 8 && bytes[..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+        return decode_png(bytes);
+    }
     if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
         return decode_bmp(bytes);
     }
     if bytes.len() >= 2 && (bytes.starts_with(b"P6") || bytes.starts_with(b"P3")) {
         return decode_ppm(bytes);
     }
-    Err("unsupported binary image format (supported: BMP, PPM P3/P6, data:image/fyre+rgba)".to_owned())
+    Err("unsupported binary image format (supported: PNG, BMP, PPM P3/P6, data:image/fyre+rgba)".to_owned())
+}
+
+// ============================================================================
+// Pure-Rust PNG + Zlib (RFC 1950) + DEFLATE (RFC 1951) Decoder
+// ============================================================================
+
+fn decode_png(bytes: &[u8]) -> Result<FyreImageBitmap, String> {
+    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 33 || bytes[..8] != PNG_SIG {
+        return Err("invalid PNG signature".to_owned());
+    }
+
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut interlace = 0u8;
+    let mut seen_ihdr = false;
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            return Err("PNG chunk length overflow".to_owned());
+        };
+        if data_end + 4 > bytes.len() {
+            return Err("truncated PNG chunk".to_owned());
+        }
+        let data = &bytes[data_start..data_end];
+        pos = data_end + 4; // skip 4-byte CRC
+
+        match ctype {
+            b"IHDR" => {
+                if data.len() != 13 {
+                    return Err("invalid PNG IHDR length".to_owned());
+                }
+                width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                bit_depth = data[8];
+                color_type = data[9];
+                let compression = data[10];
+                let filter = data[11];
+                interlace = data[12];
+                if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
+                    return Err(format!("PNG dimensions {width}x{height} out of supported range"));
+                }
+                if compression != 0 || filter != 0 || interlace > 1 {
+                    return Err("unsupported PNG compression/filter/interlace method".to_owned());
+                }
+                let valid_combo = matches!(
+                    (color_type, bit_depth),
+                    (0, 1 | 2 | 4 | 8 | 16)
+                        | (2, 8 | 16)
+                        | (3, 1 | 2 | 4 | 8)
+                        | (4, 8 | 16)
+                        | (6, 8 | 16)
+                );
+                if !valid_combo {
+                    return Err(format!(
+                        "unsupported PNG color_type={color_type} bit_depth={bit_depth}"
+                    ));
+                }
+                seen_ihdr = true;
+            }
+            b"PLTE" => {
+                if !data.len().is_multiple_of(3) {
+                    return Err("invalid PNG PLTE chunk length".to_owned());
+                }
+                palette.clear();
+                for rgb in data.chunks_exact(3) {
+                    palette.push([rgb[0], rgb[1], rgb[2]]);
+                }
+            }
+            b"tRNS" => {
+                trns.clear();
+                trns.extend_from_slice(data);
+            }
+            b"IDAT" => {
+                if idat.len().saturating_add(data.len()) > 8 * 1024 * 1024 {
+                    return Err("PNG IDAT exceeds 8 MiB limit".to_owned());
+                }
+                idat.extend_from_slice(data);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+    }
+
+    if !seen_ihdr || idat.is_empty() {
+        return Err("incomplete PNG stream (missing IHDR or IDAT)".to_owned());
+    }
+    if color_type == 3 && palette.is_empty() {
+        return Err("indexed PNG missing PLTE palette".to_owned());
+    }
+
+    let raw = zlib_decompress(&idat, MAX_PNG_RAW_BYTES)?;
+    let channels: usize = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Err("unsupported PNG color type".to_owned()),
+    };
+    let bits_per_pixel = channels * usize::from(bit_depth);
+    let bpp = bits_per_pixel.div_ceil(8).max(1);
+    let w = width as usize;
+    let h = height as usize;
+    let mut pixels = vec![[0u8; 4]; w * h];
+
+    let unpack_row = |scanline: &[u8], row_w: usize, emit: &mut dyn FnMut(usize, [u8; 4])| -> Result<(), String> {
+        for x in 0..row_w {
+            let rgba = decode_png_pixel(
+                scanline,
+                x,
+                bit_depth,
+                color_type,
+                &palette,
+                &trns,
+            )?;
+            emit(x, rgba);
+        }
+        Ok(())
+    };
+
+    if interlace == 0 {
+        let stride = (w * bits_per_pixel).div_ceil(8);
+        let expected = h.saturating_mul(stride.saturating_add(1));
+        if raw.len() < expected {
+            return Err("truncated decompressed PNG scanlines".to_owned());
+        }
+        let mut prev = vec![0u8; stride];
+        let mut curr = vec![0u8; stride];
+        for y in 0..h {
+            let row_start = y * (stride + 1);
+            let filter_type = raw[row_start];
+            unfilter_png_scanline(filter_type, &raw[row_start + 1..row_start + 1 + stride], &prev, &mut curr, bpp)?;
+            let row_out = &mut pixels[y * w..(y + 1) * w];
+            unpack_row(&curr, w, &mut |x, rgba| {
+                row_out[x] = rgba;
+            })?;
+            prev.copy_from_slice(&curr);
+        }
+    } else {
+        // Adam7 interlaced decoding (7 sub-passes).
+        const ADAM7: [(usize, usize, usize, usize); 7] = [
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ];
+        let mut offset = 0usize;
+        for &(x0, y0, dx, dy) in &ADAM7 {
+            if x0 >= w || y0 >= h {
+                continue;
+            }
+            let pw = (w - x0).div_ceil(dx);
+            let ph = (h - y0).div_ceil(dy);
+            let stride = (pw * bits_per_pixel).div_ceil(8);
+            let need = ph.saturating_mul(stride.saturating_add(1));
+            if offset.saturating_add(need) > raw.len() {
+                return Err("truncated Adam7 interlaced PNG data".to_owned());
+            }
+            let mut prev = vec![0u8; stride];
+            let mut curr = vec![0u8; stride];
+            for py in 0..ph {
+                let row_start = offset + py * (stride + 1);
+                let filter_type = raw[row_start];
+                unfilter_png_scanline(filter_type, &raw[row_start + 1..row_start + 1 + stride], &prev, &mut curr, bpp)?;
+                let dst_y = y0 + py * dy;
+                unpack_row(&curr, pw, &mut |px, rgba| {
+                    let dst_x = x0 + px * dx;
+                    pixels[dst_y * w + dst_x] = rgba;
+                })?;
+                prev.copy_from_slice(&curr);
+            }
+            offset += need;
+        }
+    }
+
+    Ok(FyreImageBitmap { width, height, pixels })
+}
+
+fn unfilter_png_scanline(
+    filter_type: u8,
+    src: &[u8],
+    prev: &[u8],
+    dst: &mut [u8],
+    bpp: usize,
+) -> Result<(), String> {
+    match filter_type {
+        0 => dst.copy_from_slice(src),
+        1 => {
+            for i in 0..src.len() {
+                let a = if i >= bpp { dst[i - bpp] } else { 0 };
+                dst[i] = src[i].wrapping_add(a);
+            }
+        }
+        2 => {
+            for i in 0..src.len() {
+                dst[i] = src[i].wrapping_add(prev[i]);
+            }
+        }
+        3 => {
+            for i in 0..src.len() {
+                let a = if i >= bpp { u16::from(dst[i - bpp]) } else { 0 };
+                let b = u16::from(prev[i]);
+                #[allow(clippy::cast_possible_truncation)]
+                let avg = ((a + b) >> 1) as u8;
+                dst[i] = src[i].wrapping_add(avg);
+            }
+        }
+        4 => {
+            for i in 0..src.len() {
+                let a = if i >= bpp { dst[i - bpp] } else { 0 };
+                let b = prev[i];
+                let c = if i >= bpp { prev[i - bpp] } else { 0 };
+                dst[i] = src[i].wrapping_add(paeth_predictor(a, b, c));
+            }
+        }
+        other => return Err(format!("invalid PNG scanline filter type {other}")),
+    }
+    Ok(())
+}
+
+const fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a as i32;
+    let bi = b as i32;
+    let ci = c as i32;
+    let p = ai + bi - ci;
+    let pa = (p - ai).abs();
+    let pb = (p - bi).abs();
+    let pc = (p - ci).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+fn extract_subbyte_sample(row: &[u8], index: usize, bit_depth: u8) -> u8 {
+    let bd = usize::from(bit_depth);
+    let bit_offset = index * bd;
+    let byte = row.get(bit_offset / 8).copied().unwrap_or(0);
+    let shift = 8 - bd - (bit_offset % 8);
+    let mask = (1u8 << bit_depth) - 1;
+    (byte >> shift) & mask
+}
+
+fn scale_sample_to_u8(sample: u8, bit_depth: u8) -> u8 {
+    match bit_depth {
+        1 => if sample != 0 { 255 } else { 0 },
+        2 => sample * 85,
+        4 => sample * 17,
+        _ => sample,
+    }
+}
+
+fn decode_png_pixel(
+    row: &[u8],
+    x: usize,
+    bit_depth: u8,
+    color_type: u8,
+    palette: &[[u8; 3]],
+    trns: &[u8],
+) -> Result<[u8; 4], String> {
+    match color_type {
+        0 => {
+            // Grayscale
+            let (raw_val, g) = if bit_depth < 8 {
+                let s = extract_subbyte_sample(row, x, bit_depth);
+                (u16::from(s), scale_sample_to_u8(s, bit_depth))
+            } else if bit_depth == 8 {
+                let v = row[x];
+                (u16::from(v), v)
+            } else {
+                let p = x * 2;
+                let v = u16::from_be_bytes([row[p], row[p + 1]]);
+                (v, row[p])
+            };
+            let a = if trns.len() >= 2 && u16::from_be_bytes([trns[0], trns[1]]) == raw_val {
+                0
+            } else {
+                255
+            };
+            Ok([g, g, g, a])
+        }
+        2 => {
+            // Truecolor RGB
+            let (r, g, b, r16, g16, b16) = if bit_depth == 8 {
+                let p = x * 3;
+                (row[p], row[p + 1], row[p + 2], u16::from(row[p]), u16::from(row[p + 1]), u16::from(row[p + 2]))
+            } else {
+                let p = x * 6;
+                (
+                    row[p],
+                    row[p + 2],
+                    row[p + 4],
+                    u16::from_be_bytes([row[p], row[p + 1]]),
+                    u16::from_be_bytes([row[p + 2], row[p + 3]]),
+                    u16::from_be_bytes([row[p + 4], row[p + 5]]),
+                )
+            };
+            let a = if trns.len() >= 6
+                && u16::from_be_bytes([trns[0], trns[1]]) == r16
+                && u16::from_be_bytes([trns[2], trns[3]]) == g16
+                && u16::from_be_bytes([trns[4], trns[5]]) == b16
+            {
+                0
+            } else {
+                255
+            };
+            Ok([r, g, b, a])
+        }
+        3 => {
+            // Indexed PLTE
+            let idx = if bit_depth < 8 {
+                usize::from(extract_subbyte_sample(row, x, bit_depth))
+            } else {
+                usize::from(row[x])
+            };
+            let rgb = palette
+                .get(idx)
+                .copied()
+                .ok_or_else(|| "PNG palette index out of range".to_owned())?;
+            let a = trns.get(idx).copied().unwrap_or(255);
+            Ok([rgb[0], rgb[1], rgb[2], a])
+        }
+        4 => {
+            // Grayscale + Alpha
+            let (g, a) = if bit_depth == 8 {
+                let p = x * 2;
+                (row[p], row[p + 1])
+            } else {
+                let p = x * 4;
+                (row[p], row[p + 2])
+            };
+            Ok([g, g, g, a])
+        }
+        6 => {
+            // Truecolor RGBA
+            if bit_depth == 8 {
+                let p = x * 4;
+                Ok([row[p], row[p + 1], row[p + 2], row[p + 3]])
+            } else {
+                let p = x * 8;
+                Ok([row[p], row[p + 2], row[p + 4], row[p + 6]])
+            }
+        }
+        _ => Err("unsupported PNG color type".to_owned()),
+    }
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_buf: u32,
+    bit_count: u8,
+}
+
+impl<'a> BitReader<'a> {
+    const fn new(data: &'a [u8]) -> Self {
+        Self { data, byte_pos: 0, bit_buf: 0, bit_count: 0 }
+    }
+
+    fn fill(&mut self, needed: u8) -> Result<(), String> {
+        while self.bit_count < needed {
+            let b = *self
+                .data
+                .get(self.byte_pos)
+                .ok_or_else(|| "unexpected EOF in DEFLATE stream".to_owned())?;
+            self.byte_pos += 1;
+            self.bit_buf |= u32::from(b) << self.bit_count;
+            self.bit_count += 8;
+        }
+        Ok(())
+    }
+
+    fn read_bits(&mut self, n: u8) -> Result<u32, String> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.fill(n)?;
+        let mask = (1u32 << n) - 1;
+        let val = self.bit_buf & mask;
+        self.bit_buf >>= n;
+        self.bit_count -= n;
+        Ok(val)
+    }
+
+    fn align_byte(&mut self) {
+        let drop = self.bit_count % 8;
+        self.bit_buf >>= drop;
+        self.bit_count -= drop;
+    }
+
+    fn read_aligned_u16(&mut self) -> Result<u16, String> {
+        let lo = self.read_bits(8)? as u8;
+        let hi = self.read_bits(8)? as u8;
+        Ok(u16::from_le_bytes([lo, hi]))
+    }
+
+    fn read_aligned_bytes(&mut self, len: usize, out: &mut Vec<u8>, max_out: usize) -> Result<(), String> {
+        if out.len().saturating_add(len) > max_out {
+            return Err("DEFLATE output exceeds maximum size limit".to_owned());
+        }
+        for _ in 0..len {
+            let b = self.read_bits(8)? as u8;
+            out.push(b);
+        }
+        Ok(())
+    }
+}
+
+struct HuffmanTable {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffmanTable {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return Err("DEFLATE Huffman code length > 15".to_owned());
+            }
+            if len > 0 {
+                counts[usize::from(len)] = counts[usize::from(len)]
+                    .checked_add(1)
+                    .ok_or_else(|| "Huffman code count overflow".to_owned())?;
+            }
+        }
+        let mut offsets = [0u16; 16];
+        let mut total = 0u16;
+        for bits in 1..=15 {
+            offsets[bits] = total;
+            total = total.saturating_add(counts[bits]);
+        }
+        let mut symbols = vec![0u16; usize::from(total)];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let idx = usize::from(offsets[usize::from(len)]);
+                symbols[idx] = u16::try_from(sym).unwrap_or(0);
+                offsets[usize::from(len)] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, String> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for bits in 1..=15 {
+            code |= reader.read_bits(1)? as i32;
+            let count = i32::from(self.counts[bits]);
+            if code - count < first {
+                let sym_idx = usize::try_from(index + (code - first))
+                    .map_err(|_| "invalid Huffman symbol index".to_owned())?;
+                return self
+                    .symbols
+                    .get(sym_idx)
+                    .copied()
+                    .ok_or_else(|| "corrupt DEFLATE Huffman code".to_owned());
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("invalid DEFLATE Huffman code".to_owned())
+    }
+}
+
+fn zlib_decompress(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    if data.len() < 6 {
+        return Err("truncated zlib stream".to_owned());
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 {
+        return Err("unsupported zlib compression method".to_owned());
+    }
+    if !((u16::from(cmf) << 8) | u16::from(flg)).is_multiple_of(31) {
+        return Err("invalid zlib header checksum".to_owned());
+    }
+    if (flg & 0x20) != 0 {
+        return Err("preset zlib dictionaries are not supported".to_owned());
+    }
+    inflate_deflate(&data[2..], max_out)
+}
+
+fn inflate_deflate(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    const LEN_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    const CODE_LEN_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+
+    let mut reader = BitReader::new(data);
+    let mut out = Vec::new();
+
+    loop {
+        let bfinal = reader.read_bits(1)?;
+        let btype = reader.read_bits(2)?;
+        match btype {
+            0 => {
+                reader.align_byte();
+                let len = reader.read_aligned_u16()?;
+                let nlen = reader.read_aligned_u16()?;
+                if len != !nlen {
+                    return Err("DEFLATE stored block length mismatch".to_owned());
+                }
+                reader.read_aligned_bytes(usize::from(len), &mut out, max_out)?;
+            }
+            1 | 2 => {
+                let (lit_table, dist_table) = if btype == 1 {
+                    let mut lit_lens = [0u8; 288];
+                    lit_lens[..=143].fill(8);
+                    lit_lens[144..=255].fill(9);
+                    lit_lens[256..=279].fill(7);
+                    lit_lens[280..=287].fill(8);
+                    let dist_lens = [5u8; 32];
+                    (HuffmanTable::from_lengths(&lit_lens)?, HuffmanTable::from_lengths(&dist_lens)?)
+                } else {
+                    let hlit = reader.read_bits(5)? as usize + 257;
+                    let hdist = reader.read_bits(5)? as usize + 1;
+                    let hclen = reader.read_bits(4)? as usize + 4;
+                    if hlit > 286 || hdist > 30 {
+                        return Err("DEFLATE dynamic Huffman header out of range".to_owned());
+                    }
+                    let mut cl_lens = [0u8; 19];
+                    for &slot in CODE_LEN_ORDER.iter().take(hclen) {
+                        cl_lens[slot] = reader.read_bits(3)? as u8;
+                    }
+                    let cl_table = HuffmanTable::from_lengths(&cl_lens)?;
+                    let total_codes = hlit + hdist;
+                    let mut all_lens = Vec::with_capacity(total_codes);
+                    while all_lens.len() < total_codes {
+                        let sym = cl_table.decode(&mut reader)?;
+                        match sym {
+                            0..=15 => all_lens.push(sym as u8),
+                            16 => {
+                                let prev = *all_lens
+                                    .last()
+                                    .ok_or_else(|| "DEFLATE repeat code with no previous length".to_owned())?;
+                                let rep = reader.read_bits(2)? as usize + 3;
+                                for _ in 0..rep {
+                                    all_lens.push(prev);
+                                }
+                            }
+                            17 => {
+                                let rep = reader.read_bits(3)? as usize + 3;
+                                all_lens.resize(all_lens.len() + rep, 0);
+                            }
+                            18 => {
+                                let rep = reader.read_bits(7)? as usize + 11;
+                                all_lens.resize(all_lens.len() + rep, 0);
+                            }
+                            _ => return Err("invalid DEFLATE code-length symbol".to_owned()),
+                        }
+                    }
+                    if all_lens.len() != total_codes {
+                        return Err("DEFLATE code-length overrun".to_owned());
+                    }
+                    (
+                        HuffmanTable::from_lengths(&all_lens[..hlit])?,
+                        HuffmanTable::from_lengths(&all_lens[hlit..])?,
+                    )
+                };
+
+                loop {
+                    let sym = lit_table.decode(&mut reader)?;
+                    if sym < 256 {
+                        if out.len() >= max_out {
+                            return Err("DEFLATE output exceeds maximum size limit".to_owned());
+                        }
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let len_idx = usize::from(sym - 257);
+                        if len_idx >= LEN_BASE.len() {
+                            return Err("invalid DEFLATE length symbol".to_owned());
+                        }
+                        let match_len = LEN_BASE[len_idx] + reader.read_bits(LEN_EXTRA[len_idx])? as usize;
+                        let dist_sym = usize::from(dist_table.decode(&mut reader)?);
+                        if dist_sym >= DIST_BASE.len() {
+                            return Err("invalid DEFLATE distance symbol".to_owned());
+                        }
+                        let dist = DIST_BASE[dist_sym] + reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return Err("DEFLATE back-reference before start of output".to_owned());
+                        }
+                        if out.len().saturating_add(match_len) > max_out {
+                            return Err("DEFLATE output exceeds maximum size limit".to_owned());
+                        }
+                        for _ in 0..match_len {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+            _ => return Err("invalid DEFLATE block type 3".to_owned()),
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+
+    Ok(out)
 }
 
 fn decode_fyre_rgba(bytes: &[u8]) -> Result<FyreImageBitmap, String> {
@@ -508,15 +1255,55 @@ fn http_get_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response".to_owned())?;
-    let status_line = std::str::from_utf8(&raw[..sep])
-        .unwrap_or("")
-        .lines()
-        .next()
-        .unwrap_or("");
-    if !status_line.contains(" 200 ") {
+    let headers_str = std::str::from_utf8(&raw[..sep]).unwrap_or("");
+    let status_line = headers_str.lines().next().unwrap_or("");
+    let status_ok = status_line
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|code| code == "200");
+    if !status_ok {
         return Err(format!("HTTP error: {status_line}"));
     }
-    Ok(raw[sep + 4..].to_vec())
+    let is_chunked = headers_str.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let body = &raw[sep + 4..];
+    if is_chunked {
+        decode_chunked_body(body)
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while !body.is_empty() {
+        let Some(crlf) = body.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = std::str::from_utf8(&body[..crlf])
+            .map_err(|_| "invalid chunked size header".to_owned())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_str, 16)
+            .map_err(|_| "invalid hex chunk size".to_owned())?;
+        body = &body[crlf + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if body.len() < chunk_len {
+            return Err("truncated HTTP chunked body".to_owned());
+        }
+        out.extend_from_slice(&body[..chunk_len]);
+        body = &body[chunk_len..];
+        if body.starts_with(b"\r\n") {
+            body = &body[2..];
+        }
+    }
+    Ok(out)
 }
 
 /// Generates crisp procedural TrueColor sample bitmaps for `fyre://sample/<name>`.
@@ -625,6 +1412,19 @@ fn percent_decode(input: &str) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// Renders an `<AsyncImage>` loading placeholder while a remote fetch is pending.
+pub fn render_image_loading_placeholder(area: Rect, buf: &mut Buffer, alt: &str, style: Style) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let label = if alt.trim().is_empty() { "image" } else { alt.trim() };
+    Paragraph::new(Line::from(Span::styled(
+        format!("[IMG: Loading {label}...]"),
+        style.add_modifier(Modifier::DIM),
+    )))
+    .render(Rect::new(area.x, area.y, area.width, 1), buf);
 }
 
 /// Renders an `<AsyncImage>` fallback box displaying `alt` text when loading fails.

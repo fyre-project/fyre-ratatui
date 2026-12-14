@@ -418,9 +418,15 @@ impl FyreStore {
 
     /// Replaces the entire store contents directly from a [`FyreSubtreeNode`] snapshot.
     pub fn load_subtree(&mut self, root: &FyreSubtreeNode) {
+        self.load_subtree_with_id_offset(root, 0);
+    }
+
+    /// Replaces the store contents from `root`, offsetting every node ID by `id_offset` so
+    /// overlay templates (e.g. VML §5 lifecycle overlays) never collide with main DOM node IDs.
+    pub fn load_subtree_with_id_offset(&mut self, root: &FyreSubtreeNode, id_offset: u64) {
         self.nodes.clear();
-        self.insert_subtree(root, None);
-        self.root = Some(root.id);
+        self.insert_subtree_offset(root, None, id_offset);
+        self.root = Some(FyreNodeId(root.id.0.wrapping_add(id_offset)));
     }
 
     /// Returns the root node ID, if a document is loaded.
@@ -543,9 +549,23 @@ impl FyreStore {
     }
 
     fn insert_subtree(&mut self, subtree: &FyreSubtreeNode, parent: Option<FyreNodeId>) {
-        let child_ids: Vec<FyreNodeId> = subtree.children.iter().map(|c| c.id).collect();
+        self.insert_subtree_offset(subtree, parent, 0);
+    }
+
+    fn insert_subtree_offset(
+        &mut self,
+        subtree: &FyreSubtreeNode,
+        parent: Option<FyreNodeId>,
+        id_offset: u64,
+    ) {
+        let mapped_id = FyreNodeId(subtree.id.0.wrapping_add(id_offset));
+        let child_ids: Vec<FyreNodeId> = subtree
+            .children
+            .iter()
+            .map(|c| FyreNodeId(c.id.0.wrapping_add(id_offset)))
+            .collect();
         let stored = StoredNode {
-            id: subtree.id,
+            id: mapped_id,
             kind: subtree.kind,
             tag: subtree.tag.clone(),
             text: subtree.text.clone(),
@@ -557,10 +577,10 @@ impl FyreStore {
             control_state: subtree.control_state.clone(),
             interaction_states: subtree.interaction_states,
         };
-        self.nodes.insert(subtree.id, stored);
+        self.nodes.insert(mapped_id, stored);
 
         for child in &subtree.children {
-            self.insert_subtree(child, Some(subtree.id));
+            self.insert_subtree_offset(child, Some(mapped_id), id_offset);
         }
     }
 

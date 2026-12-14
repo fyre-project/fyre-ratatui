@@ -422,7 +422,7 @@ fn capabilities_all_four_tui_builtins_and_host_hook_roundtrip() {
     assert!(manifest.capability_ids.contains(&"clipboard".to_owned()));
     assert!(manifest.capability_ids.contains(&"haptics".to_owned()));
     assert!(manifest.capability_ids.contains(&"notifications".to_owned()));
-    assert!(manifest.capability_ids.contains(&"file_picker".to_owned()));
+    assert!(manifest.capability_ids.contains(&"fyre.filePicker".to_owned()));
     assert!(manifest.elements.iter().any(|e| e.tag_name == "Link"));
 
     // 1. OSC-52 Clipboard capability (write + read)
@@ -460,15 +460,19 @@ fn capabilities_all_four_tui_builtins_and_host_hook_roundtrip() {
     assert!(n_res.contains("777;notify;Build;Passed"));
     assert_eq!(notif.history().len(), 1);
 
-    // 4. TUI File Picker capability (injectable mock + modal render)
+    // 4. TUI File Picker capability (canonical "fyre.filePicker" + legacy "file_picker" alias + modal render)
     let picker = Arc::new(TuiFilePickerCapability::with_mock_picker(|_dir, _ext| {
         Some(PathBuf::from("/tmp/demo.vml"))
     }));
     engine.register_capability(picker);
     let pick_res = engine
-        .invoke_capability("file_picker", "pick", "{}")
-        .expect("file picker");
+        .invoke_capability("fyre.filePicker", "pick", "{}")
+        .expect("canonical fyre.filePicker");
     assert!(pick_res.contains("/tmp/demo.vml"));
+    let alias_res = engine
+        .invoke_capability("file_picker", "pick", "{}")
+        .expect("legacy file_picker alias");
+    assert!(alias_res.contains("/tmp/demo.vml"));
 
     // Interactive TuiFilePickerModal renders cleanly
     let modal = TuiFilePickerModal::open_dir(std::env::temp_dir(), None);
@@ -1053,4 +1057,443 @@ fn devtools_local_http_json_rpc_and_mcp_server_end_to_end() {
     assert!(mcp_resp.contains("DOM.getDocument"));
 
     engine.stop_devtools();
+}
+
+// ============================================================================
+// 5. Audit Regression Tests (P0/P1/P2 Fixes)
+// ============================================================================
+
+#[test]
+fn short_terminal_overlays_never_panic_at_20x6_24x7_and_38x10() {
+    use fyre_ratatui::TuiFilePickerCapability;
+    use std::sync::Arc;
+
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route(
+        "/tiny",
+        r#"<!doctype ratatui+vml>
+<vml>
+  <head>
+    <template name="error" presentation="overlay">
+      <VStack>
+        <Heading>Error 503</Heading>
+        <Text context="errorMessage" />
+        <HStack gap="1">
+          <Button action="retry">Retry</Button>
+          <Button action="back">Back</Button>
+        </HStack>
+      </VStack>
+    </template>
+  </head>
+  <body>
+    <VStack>
+      <Button id="bg-btn">Background</Button>
+      <Modal id="m1" open="true" title="Tiny Modal">
+        <Text>Body</Text>
+        <Button id="m-close">Close</Button>
+      </Modal>
+    </VStack>
+  </body>
+</vml>"#,
+    );
+    host.set_simulated_status("/err503", Some(503));
+
+    let mut engine = FyreEngine::with_local_host(host);
+    let tab = engine.create_tab(Some("/tiny"));
+
+    for &(w, h) in &[(20u16, 6u16), (24, 7), (38, 10)] {
+        // 1. <Modal>
+        let _ = render_to_buffer(engine.session(tab).unwrap(), w, h);
+
+        // 2. <Sheet>
+        assert!(engine.present_sheet(tab, "/sheet", "<Sheet title=\"S\"><Text>Hi</Text></Sheet>"));
+        let _ = render_to_buffer(engine.session(tab).unwrap(), w, h);
+
+        // 3. <FullScreenCover>
+        assert!(engine.present_full_screen_cover(
+            tab,
+            "/cover",
+            "<FullScreenCover title=\"C\"><Text>Cover</Text></FullScreenCover>",
+        ));
+        let _ = render_to_buffer(engine.session(tab).unwrap(), w, h);
+        engine.dismiss_presentation(tab);
+
+        // 4. <LifecycleOverlay>
+        engine.navigate(tab, "/err503");
+        let _ = render_to_buffer(engine.session(tab).unwrap(), w, h);
+
+        // 5. Native Dialogs (Alert, Confirm, Prompt)
+        for kind in [
+            FyreDialogKind::Alert("Alert msg".into()),
+            FyreDialogKind::Confirm("Confirm?".into()),
+            FyreDialogKind::Prompt {
+                message: "Tag:".into(),
+                default_text: "v1".into(),
+            },
+        ] {
+            let req = engine.host_mut().request_dialog(tab, kind);
+            engine.poll_events();
+            let _ = render_to_buffer(engine.session(tab).unwrap(), w, h);
+            let _ = engine.respond_dialog(req.id, FyreDialogResponse::Dismissed);
+        }
+
+        // 6. Interactive TuiFilePickerModal
+        engine.register_capability(Arc::new(TuiFilePickerCapability::new()));
+        let _ = engine.invoke_capability("fyre.filePicker", "pick", "{}");
+        let _ = render_to_buffer(engine.session(tab).unwrap(), w, h);
+        engine
+            .capabilities()
+            .with_file_picker_modal_mut(|m| m.cancel());
+
+        engine.navigate(tab, "/tiny");
+    }
+}
+
+#[test]
+fn modal_sheet_cover_and_lifecycle_suppress_background_hits_and_focus() {
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route(
+        "/base",
+        r#"<!doctype ratatui+vml>
+<vml>
+  <head>
+    <template name="error" presentation="overlay">
+      <VStack>
+        <Text>Upstream Failure</Text>
+        <HStack gap="1">
+          <Button action="retry">Retry Now</Button>
+          <Button action="back">Go Back</Button>
+        </HStack>
+      </VStack>
+    </template>
+  </head>
+  <body>
+    <VStack>
+      <Button id="bg-btn">Background Action</Button>
+    </VStack>
+  </body>
+</vml>"#,
+    );
+    host.register_static_route(
+        "/with-modal",
+        r#"<VStack>
+          <Button id="bg-btn">Background Action</Button>
+          <Modal id="m" open="true" title="Top Modal">
+            <Button id="modal-ok">Modal OK</Button>
+          </Modal>
+        </VStack>"#,
+    );
+    host.set_simulated_status("/fail503", Some(503));
+
+    let mut engine = FyreEngine::with_local_host(host);
+    let tab = engine.create_tab(Some("/with-modal"));
+    let bg_id = engine.session(tab).unwrap().store.find_by_attr_id("bg-btn").unwrap().id;
+    let ok_id = engine.session(tab).unwrap().store.find_by_attr_id("modal-ok").unwrap().id;
+
+    // Open <Modal> suppresses background button hits & focus!
+    let (_buf, ctx) = render_to_buffer(engine.session(tab).unwrap(), 80, 20);
+    assert!(ctx.modal_active);
+    assert!(!ctx.focus_order.contains(&bg_id), "background button must not be focusable behind Modal");
+    assert!(ctx.hit_rects.iter().all(|(_, id)| *id != bg_id), "background button must not be clickable behind Modal");
+    assert!(ctx.focus_order.contains(&ok_id), "modal button must be focusable");
+
+    // Open <LifecycleOverlay> suppresses background hits AND exposes Retry/Go Back in focus_order!
+    engine.navigate(tab, "/base");
+    let bg_base_id = engine.session(tab).unwrap().store.find_by_attr_id("bg-btn").unwrap().id;
+    engine.navigate(tab, "/fail503");
+    let (_buf2, ctx2) = render_to_buffer(engine.session(tab).unwrap(), 80, 20);
+    assert!(ctx2.modal_active);
+    assert!(!ctx2.focus_order.contains(&bg_base_id));
+    assert!(ctx2.hit_rects.iter().all(|(_, id)| *id != bg_base_id));
+    assert_eq!(ctx2.lifecycle_focus_actions.len(), 2);
+    assert!(ctx2.lifecycle_focus_actions.iter().any(|(_, a)| a == "retry"));
+    assert!(ctx2.lifecycle_focus_actions.iter().any(|(_, a)| a == "back"));
+    for (nid, _) in &ctx2.lifecycle_focus_actions {
+        assert!(ctx2.focus_order.contains(nid), "lifecycle action button must be in focus_order");
+    }
+}
+
+fn build_test_png(width: u32, height: u32, color_type: u8, scanlines: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        (b << 16) | a
+    }
+    fn push_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(ctype);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(color_type);
+    ihdr.push(0); // deflate
+    ihdr.push(0); // filter
+    ihdr.push(0); // non-interlaced
+    push_chunk(&mut out, b"IHDR", &ihdr);
+
+    // Zlib stream wrapping a single stored DEFLATE block
+    let mut zlib = vec![0x78, 0x01];
+    zlib.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    let len = scanlines.len() as u16;
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(scanlines);
+    zlib.extend_from_slice(&adler32(scanlines).to_be_bytes());
+    push_chunk(&mut out, b"IDAT", &zlib);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[test]
+fn async_image_non_blocking_http_worker_and_real_png_decoding() {
+    use fyre_ratatui::{CachedImageEntry, decode_image_bytes};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    // 1. Real 2x2 RGBA PNG with filter 0 (None) on row 0 and filter 1 (Sub) on row 1
+    // Row 0: [255,0,0,255], [0,255,0,255]
+    // Row 1 raw: [0,0,255,255], [255,255,255,255] -> Sub filtered: [0,0,255,255], [255,255,0,0]
+    let scanlines = [
+        0u8, 255, 0, 0, 255, 0, 255, 0, 255,
+        1u8, 0, 0, 255, 255, 255, 255, 0, 0,
+    ];
+    let png_bytes = build_test_png(2, 2, 6, &scanlines);
+    let decoded = decode_image_bytes(&png_bytes).expect("decode RGBA PNG");
+    assert_eq!(decoded.width, 2);
+    assert_eq!(decoded.height, 2);
+    assert_eq!(decoded.pixels[0], [255, 0, 0, 255]);
+    assert_eq!(decoded.pixels[1], [0, 255, 0, 255]);
+    assert_eq!(decoded.pixels[2], [0, 0, 255, 255]);
+    assert_eq!(decoded.pixels[3], [255, 255, 255, 255]);
+
+    // 2. Real compressed 1x1 red PNG via data:image/png;base64,... (dynamic/fixed Huffman zlib)
+    let data_uri_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    let cache = fyre_ratatui::FyreImageCache::new();
+    match cache.resolve(data_uri_png) {
+        CachedImageEntry::Ready(bmp) => {
+            assert_eq!(bmp.width, 1);
+            assert_eq!(bmp.height, 1);
+            assert_eq!(bmp.pixels[0][0], 255);
+        }
+        other => panic!("expected Ready PNG from data URI, got {other:?}"),
+    }
+
+    // 3. Unsupported scheme reports explicit error without blocking
+    match cache.resolve("https://example.invalid/logo.png") {
+        CachedImageEntry::Failed(msg) => assert!(msg.contains("https://"), "got {msg}"),
+        other => panic!("expected Failed for https://, got {other:?}"),
+    }
+
+    // 4. Remote http:// fetch MUST NOT block render/draw — returns Pending immediately while
+    //    background worker serves the PNG after an intentional 80ms delay!
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock image server");
+    let port = listener.local_addr().unwrap().port();
+    let srv_png = png_bytes.clone();
+    let srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            thread::sleep(Duration::from_millis(80));
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                srv_png.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&srv_png);
+            let _ = stream.flush();
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}/sprite.png");
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route(
+        "/remote-img",
+        format!(r#"<AsyncImage id="rimg" src="{url}" alt="Remote Sprite" style="height(3)" />"#),
+    );
+    let mut engine = FyreEngine::with_local_host(host);
+    let tab = engine.create_tab(Some("/remote-img"));
+
+    let t0 = Instant::now();
+    let first_frame = render_to_string(engine.session(tab).unwrap(), 40, 6);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "draw() blocked for {elapsed:?} waiting on remote HTTP image!"
+    );
+    assert!(
+        first_frame.contains("[IMG: Loading Remote Sprite...]"),
+        "expected loading placeholder on first frame, got:\n{first_frame}"
+    );
+
+    // Wait for background worker to finish and verify next draw renders the decoded PNG!
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while engine.image_cache().revision() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = srv.join();
+    let ready_frame = render_to_string(engine.session(tab).unwrap(), 40, 6);
+    assert!(
+        ready_frame.contains('▀'),
+        "expected half-block decoded PNG after background fetch, got:\n{ready_frame}"
+    );
+}
+
+#[test]
+fn devtools_fragmented_tcp_framing_and_highlight_node_null_clears() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::thread;
+    use std::time::Duration;
+
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route("/dt2", "<VStack><Button id=\"go\">Inspect Target</Button></VStack>");
+    let mut engine = FyreEngine::with_local_host(host);
+    let tab = engine.create_tab(Some("/dt2"));
+    let go_id = engine.session(tab).unwrap().store.find_by_attr_id("go").unwrap().id;
+    let _ = render_to_buffer(engine.session(tab).unwrap(), 80, 12);
+
+    let opts = fyre_bridge::FyreDevToolsOptions {
+        enabled: true,
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        enable_mcp: true,
+        mcp_port: 0,
+    };
+    let info = engine.start_devtools(&opts).expect("start devtools");
+    let addr = format!("127.0.0.1:{}", info.port);
+    engine.sync_devtools_snapshot();
+
+    // Helper sending headers and body in separate fragmented TCP writes!
+    let send_fragmented_rpc = |body: &str| -> String {
+        let mut s = TcpStream::connect(&addr).expect("connect devtools");
+        let hdr = format!(
+            "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(hdr.as_bytes()).unwrap();
+        s.flush().unwrap();
+        thread::sleep(Duration::from_millis(15));
+        let mid = body.len() / 2;
+        s.write_all(&body.as_bytes()[..mid]).unwrap();
+        s.flush().unwrap();
+        thread::sleep(Duration::from_millis(10));
+        s.write_all(&body.as_bytes()[mid..]).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. Highlight node via fragmented POST
+    let hi_body = format!(
+        r#"{{"jsonrpc":"2.0","id":10,"method":"Fyre.highlightNode","params":{{"nodeId":{}}}}}"#,
+        go_id.0
+    );
+    let hi_resp = send_fragmented_rpc(&hi_body);
+    assert!(hi_resp.contains(&format!("\"highlightedNodeId\":{}", go_id.0)), "resp: {hi_resp}");
+    engine.sync_devtools_snapshot();
+    assert_eq!(engine.session(tab).unwrap().highlighted_node, Some(go_id));
+    let highlighted_frame = render_to_string(engine.session(tab).unwrap(), 80, 12);
+    assert!(highlighted_frame.contains("<Button#go>"));
+
+    // 2. Clear highlight via `Fyre.highlightNode { nodeId: null }`
+    let clear_body = r#"{"jsonrpc":"2.0","id":11,"method":"Fyre.highlightNode","params":{"nodeId":null}}"#;
+    let clear_resp = send_fragmented_rpc(clear_body);
+    assert!(clear_resp.contains("\"highlightedNodeId\":null"), "resp: {clear_resp}");
+    engine.sync_devtools_snapshot();
+    assert_eq!(
+        engine.session(tab).unwrap().highlighted_node,
+        None,
+        "highlightNode(null) must clear session.highlighted_node!"
+    );
+    let cleared_frame = render_to_string(engine.session(tab).unwrap(), 80, 12);
+    assert!(!cleared_frame.contains("<Button#go>"));
+
+    engine.stop_devtools();
+}
+
+#[test]
+fn canvas_safe_attributes_bordered_button_hit_rect_textarea_select_and_tier2_cache() {
+    use fyre_bridge::FyreHost;
+
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route(
+        "/san",
+        r#"<VStack gap="1">
+          <Button id="wide-btn" style="border(rounded); width(30); height(3)">Go</Button>
+          <TextArea id="ta" label="Notes" rows="3" value="Line 1" />
+          <Select id="sel" label="Mode" selected="b">
+            <Option value="a">Alpha</Option>
+            <Option value="b">Beta</Option>
+            <Option value="c">Gamma</Option>
+          </Select>
+          <Canvas xBounds="NaN,100" yBounds="50,10" style="height(6)">
+            <CanvasCircle x="inf" y="0" radius="-5" />
+            <CanvasRect x="0" y="0" width="-10" height="NaN" />
+          </Canvas>
+        </VStack>"#,
+    );
+    let mut engine = FyreEngine::with_local_host(host);
+    // Tier 2 per-origin disk cache is enabled by default!
+    assert!(
+        engine.host().lifecycle_templates().cache_dir().is_some(),
+        "FyreEngine must enable Tier 2 disk cache by default"
+    );
+
+    let tab = engine.create_tab(Some("/san"));
+    let (buf, ctx) = render_to_buffer(engine.session(tab).unwrap(), 60, 22);
+    let out = fyre_ratatui::buffer_to_string(&buf);
+    assert!(out.contains("Line 1"));
+    assert!(out.contains("Beta"));
+
+    // Canvas sanitized invalid bounds + NaN/Inf/negative attributes -> FYRE-ATTR-001
+    let attr_diags: Vec<_> = ctx
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == fyre_bridge::diag_codes::ATTR_SANITIZED)
+        .collect();
+    assert!(
+        attr_diags.len() >= 5,
+        "expected >=5 FYRE-ATTR-001 diagnostics from Canvas sanitization, got: {attr_diags:?}"
+    );
+
+    // Bordered centered button hit rect covers full width(30) x height(3) box
+    let btn_id = engine.session(tab).unwrap().store.find_by_attr_id("wide-btn").unwrap().id;
+    let btn_rect = ctx
+        .hit_rects
+        .iter()
+        .find(|(_, id)| *id == btn_id)
+        .map(|(r, _)| *r)
+        .expect("bordered button hit rect");
+    assert_eq!(btn_rect.width, 30);
+    assert_eq!(btn_rect.height, 3);
+    // Center of bordered button is clickable!
+    assert_eq!(ctx.hit_test(btn_rect.x + 15, btn_rect.y + 1), Some(btn_id));
 }

@@ -11,15 +11,19 @@ use fyre_bridge::{
     FyreHost, FyreInputEvent, FyreNodeId, FyreRouteResponse, FyreTabId, LocalVmlMockHost,
     RenderOp, VSS_MEDIA_TYPE, write_json_string,
 };
-use fyre_ratatui::{FyreEngine, FyreTabSession, RenderContext, rect_contains};
+use fyre_ratatui::{
+    FyreEngine, FyreTabSession, RenderContext, rect_contains, render_session_to_buffer,
+};
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use crate::fixtures::{
-    ResiliencyFault, ShowcaseState, build_animations_vml, build_benchmark_vml, build_charts_vml,
-    build_collections_vml, build_controls_vml, build_counter_vml, build_forms_vml,
-    build_indicators_vml, build_layout_vml, build_lifecycle_cached_vml, build_lifecycle_vml,
-    build_media_vml, build_navigation_vml, build_resiliency_vml, build_terminal_native_vml,
-    build_typography_vml, build_vss_vml,
+    ResiliencyFault, ShowcaseState, animation_race_ratios, build_animations_vml,
+    build_benchmark_vml, build_charts_vml, build_collections_vml, build_controls_vml,
+    build_counter_vml, build_forms_vml, build_indicators_vml, build_layout_vml,
+    build_lifecycle_cached_vml, build_lifecycle_vml, build_media_vml, build_navigation_vml,
+    build_resiliency_vml, build_terminal_native_vml, build_typography_vml, build_vss_vml,
+    format_counter_history_lines,
 };
 use crate::routes::{ShowcaseRoute, TargetPreset};
 use crate::vss_fixtures::{RATATUI_VSS, TOKENS_VSS};
@@ -86,6 +90,10 @@ pub struct ShowcaseController {
     pub inspector_scroll: u16,
     /// Remaining ticks to display `[Copied!]` feedback after an OSC-52 clipboard copy.
     pub inspector_copied_ticks: u8,
+    /// Remaining ticks to display visual status-bar flash after a `BellHapticsCapability` pulse.
+    pub haptics_flash_ticks: u8,
+    /// Most recent file path selected interactively via `TuiFilePickerModal`, if any.
+    pub last_picked_file: Option<String>,
     /// Most recent OSC-52 escape sequence produced by the `[Copy]` button (for terminal stdout / tests).
     pub last_clipboard_osc52: Option<String>,
     /// Active shell focus region (`Sidebar` vs `Content`).
@@ -173,6 +181,8 @@ impl ShowcaseController {
             inspector_tab: InspectorTab::Vml,
             inspector_scroll: 0,
             inspector_copied_ticks: 0,
+            haptics_flash_ticks: 0,
+            last_picked_file: None,
             last_clipboard_osc52: None,
             focus_area: ShellFocus::Content,
             render_ctx: RenderContext::default(),
@@ -209,7 +219,7 @@ impl ShowcaseController {
             .expect("showcase tab always exists")
     }
 
-    /// Navigates to one of the 14 showcase routes cleanly (clearing transient faults).
+    /// Navigates to one of the 16 showcase routes cleanly (clearing transient faults).
     pub fn select_route(&mut self, route: ShowcaseRoute) {
         self.current_route = route;
         self.inspector_scroll = 0;
@@ -252,17 +262,28 @@ impl ShowcaseController {
     /// Advances animation state on each timer tick (~60ms).
     pub fn tick(&mut self) {
         self.inspector_copied_ticks = self.inspector_copied_ticks.saturating_sub(1);
+        self.haptics_flash_ticks = self.haptics_flash_ticks.saturating_sub(1);
+        if self.engine.capabilities().take_haptics_visual_flash() {
+            self.haptics_flash_ticks = 6;
+        }
+        if self.engine.devtools_server().is_some() {
+            self.engine.sync_devtools_snapshot();
+        }
         let running = self
             .state
             .lock()
             .map(|st| st.anim_running)
             .unwrap_or(true);
         if running {
-            self.session_mut().advance_tick();
-            let t = self.session().tick;
+            let next_tick = self.session().tick.wrapping_add(1);
+            self.session_mut().tick = next_tick;
             if let Ok(mut guard) = self.anim_tick.lock() {
-                *guard = t;
+                *guard = next_tick;
             }
+            if self.current_route == ShowcaseRoute::Animations {
+                self.sync_animations_dom();
+            }
+            self.session_mut().advance_numeric_transitions();
         }
     }
 
@@ -278,8 +299,105 @@ impl ShowcaseController {
             .iter()
             .map(|d| format!("[{}] {}", d.code, d.message))
             .collect();
-        if let Ok(mut guard) = self.latest_diags.lock() {
-            *guard = summaries;
+        let changed = if let Ok(mut guard) = self.latest_diags.lock() {
+            let diff = *guard != summaries;
+            if diff {
+                *guard = summaries.clone();
+            }
+            diff
+        } else {
+            false
+        };
+        if changed && self.current_route == ShowcaseRoute::Resiliency {
+            self.sync_resiliency_diagnostics_dom(&summaries);
+        }
+    }
+
+    fn sync_animations_dom(&mut self) {
+        let step_offset = self
+            .state
+            .lock()
+            .map(|st| st.anim_step_offset)
+            .unwrap_or(0);
+        let effective_tick = self.session().tick.wrapping_add(step_offset);
+        let (r1, r2, r3) = animation_race_ratios(effective_tick);
+        let mut ops = Vec::new();
+        if let Some(n) = self.session().store.find_by_attr_id("anim-spinner") {
+            ops.push(RenderOp::SetAttribute {
+                node_id: n.id,
+                name: "label".to_owned(),
+                value: format!("Live Tick #{effective_tick}"),
+            });
+        }
+        for (attr_id, name, ratio) in [
+            ("anim-race-alpha", "Alpha ", r1),
+            ("anim-race-beta", "Beta  ", r2),
+            ("anim-race-gamma", "Gamma ", r3),
+        ] {
+            if let Some(n) = self.session().store.find_by_attr_id(attr_id) {
+                ops.push(RenderOp::SetAttribute {
+                    node_id: n.id,
+                    name: "ratio".to_owned(),
+                    value: format!("{ratio:.2}"),
+                });
+                ops.push(RenderOp::SetAttribute {
+                    node_id: n.id,
+                    name: "label".to_owned(),
+                    value: format!("{name} {:.0}%", ratio * 100.0),
+                });
+            }
+        }
+        if !ops.is_empty() {
+            self.engine.host_mut().emit_ops(self.tab_id, ops);
+            self.engine.poll_events();
+        }
+    }
+
+    fn sync_resiliency_diagnostics_dom(&mut self, summaries: &[String]) {
+        let mut ops = Vec::new();
+        if let Some(n) = self.session().store.find_by_attr_id("res-diag-count") {
+            ops.push(RenderOp::SetText {
+                node_id: n.id,
+                text: summaries.len().to_string(),
+            });
+        }
+        if let Some(n) = self.session().store.find_by_attr_id("res-diag-stream") {
+            let (cls, text) = if summaries.is_empty() {
+                (
+                    "muted",
+                    "No active diagnostics. Inject a fault above to observe live non-fatal isolation."
+                        .to_owned(),
+                )
+            } else {
+                (
+                    "warning",
+                    summaries
+                        .iter()
+                        .take(5)
+                        .map(|d| format!("! {d}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            };
+            ops.push(RenderOp::SetAttribute {
+                node_id: n.id,
+                name: "class".to_owned(),
+                value: cls.to_owned(),
+            });
+            ops.push(RenderOp::SetText {
+                node_id: n.id,
+                text,
+            });
+        }
+        if !ops.is_empty() {
+            self.engine.host_mut().emit_ops(self.tab_id, ops);
+            self.engine.poll_events();
+        }
+    }
+
+    fn sync_current_route_from_session(&mut self) {
+        if let Some(route) = ShowcaseRoute::from_path(&self.session().current_url) {
+            self.current_route = route;
         }
     }
 
@@ -300,42 +418,40 @@ impl ShowcaseController {
     }
 
     /// Handles a bracketed-paste terminal event (`Event::Paste`), dispatching `FyreInputEvent::Ime`
-    /// and appending pasted text to any focused `TextInput` or active Prompt dialog.
+    /// and inserting pasted text at the active cursor position in any focused `TextInput`/`TextArea`
+    /// or active Prompt dialog.
     pub fn handle_paste(&mut self, text: &str) {
         if text.is_empty() {
-            return;
-        }
-        let clean: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
-        if clean.is_empty() {
             return;
         }
         if let Some(dialog) = self.session().active_dialog.clone()
             && matches!(dialog.kind, FyreDialogKind::Prompt { .. })
         {
-            self.session_mut().dialog_prompt_buffer.push_str(&clean);
+            let clean: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+            if !clean.is_empty() {
+                self.session_mut().dialog_prompt_buffer.push_str(&clean);
+            }
             return;
         }
-        let target_node = self
-            .session()
-            .focused_node
+        let focused = self.session().focused_node;
+        let allow_newlines = focused.is_some_and(|fid| self.is_multiline_input(fid));
+        let clean: String = if allow_newlines {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.chars().filter(|&c| c != '\r' && c != '\n').collect()
+        };
+        if clean.is_empty() {
+            return;
+        }
+        let target_node = focused
             .or_else(|| self.session().store.root_id())
             .unwrap_or(FyreNodeId(0));
         self.engine
             .dispatch_paste_ime(self.tab_id, target_node, &clean);
-        if let Some(focused_id) = self.session().focused_node
+        if let Some(focused_id) = focused
             && self.is_text_input(focused_id)
-            && let Some((attr_id, mut current)) = self.session().store.node(focused_id).map(|n| {
-                let val = n
-                    .control_state
-                    .as_ref()
-                    .and_then(FyreControlState::as_text)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| n.attr("value").unwrap_or("").to_owned());
-                (n.id_attr().unwrap_or("").to_owned(), val)
-            })
         {
-            current.push_str(&clean);
-            self.apply_control_edit(focused_id, &attr_id, FyreControlState::Text(current));
+            self.insert_text_at_cursor(focused_id, &clean);
         }
     }
 
@@ -420,6 +536,38 @@ impl ShowcaseController {
             return true;
         }
 
+        // 0. Interactive TUI File Picker modal (`fyre.filePicker`) takes top priority.
+        if self.engine.capabilities().has_open_file_picker() {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.engine
+                        .capabilities()
+                        .with_file_picker_modal_mut(|m| m.move_up());
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.engine
+                        .capabilities()
+                        .with_file_picker_modal_mut(|m| m.move_down());
+                }
+                KeyCode::Enter => {
+                    if let Some(Some(chosen)) = self
+                        .engine
+                        .capabilities()
+                        .with_file_picker_modal_mut(|m| m.activate_selected())
+                    {
+                        self.last_picked_file = Some(chosen.to_string_lossy().into_owned());
+                    }
+                }
+                KeyCode::Esc => {
+                    self.engine
+                        .capabilities()
+                        .with_file_picker_modal_mut(|m| m.cancel());
+                }
+                _ => {}
+            }
+            return false;
+        }
+
         // 1. Active native modal dialog takes priority over everything.
         if let Some(dialog) = self.session().active_dialog.clone() {
             self.handle_dialog_key(&dialog, key);
@@ -472,22 +620,66 @@ impl ShowcaseController {
             return false;
         }
 
-        // 3. If a TextInput is focused in Content area, allow direct typing!
+        // 3. If a TextInput / TextArea / SearchBar is focused in Content area, handle real cursor editing!
         if self.focus_area == ShellFocus::Content
             && let Some(focused_id) = self.session().focused_node
             && self.is_text_input(focused_id)
         {
             match key.code {
                 KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.type_char_into_input(focused_id, ch);
+                    self.insert_text_at_cursor(focused_id, &ch.to_string());
                     return false;
                 }
                 KeyCode::Backspace => {
                     self.backspace_input(focused_id);
                     return false;
                 }
+                KeyCode::Delete => {
+                    self.delete_input(focused_id);
+                    return false;
+                }
+                KeyCode::Left => {
+                    self.move_text_cursor(focused_id, -1);
+                    return false;
+                }
+                KeyCode::Right => {
+                    self.move_text_cursor(focused_id, 1);
+                    return false;
+                }
+                KeyCode::Home => {
+                    self.set_text_cursor_edge(focused_id, false);
+                    return false;
+                }
+                KeyCode::End => {
+                    self.set_text_cursor_edge(focused_id, true);
+                    return false;
+                }
+                KeyCode::Enter => {
+                    if self.is_multiline_input(focused_id) {
+                        self.insert_text_at_cursor(focused_id, "\n");
+                    }
+                    return false;
+                }
                 KeyCode::Esc => {
                     self.session_mut().focused_node = None;
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
+        // 3b. If a <Select> control is focused in Content area, cycle options with arrow/Enter keys.
+        if self.focus_area == ShellFocus::Content
+            && let Some(focused_id) = self.session().focused_node
+            && self.is_select(focused_id)
+        {
+            match key.code {
+                KeyCode::Left | KeyCode::Up => {
+                    self.cycle_select_control(focused_id, -1);
+                    return false;
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.cycle_select_control(focused_id, 1);
                     return false;
                 }
                 _ => {}
@@ -529,7 +721,9 @@ impl ShowcaseController {
                 {
                     return false;
                 }
-                self.focus_area = ShellFocus::Sidebar;
+                if !self.render_ctx.modal_active {
+                    self.focus_area = ShellFocus::Sidebar;
+                }
                 return false;
             }
             KeyCode::Right => {
@@ -585,7 +779,10 @@ impl ShowcaseController {
                             FyreInputEvent::FocusChanged { node_id: Some(fid) },
                         );
                     }
-                } else if let Some(fid) = self.session().focused_node {
+                } else if let Some(fid) = self.session().focused_node
+                    && (self.render_ctx.focus_order.is_empty()
+                        || self.render_ctx.focus_order.contains(&fid))
+                {
                     self.activate_node(fid);
                 } else if let Some(first) = self.render_ctx.focus_order.first().copied() {
                     self.session_mut().focused_node = Some(first);
@@ -619,28 +816,46 @@ impl ShowcaseController {
 
         match mouse.kind {
             MouseEventKind::Moved => {
-                if !self.inspector_open && self.session().active_dialog.is_none() {
+                if !self.inspector_open
+                    && self.session().active_dialog.is_none()
+                    && !self.engine.capabilities().has_open_file_picker()
+                {
                     let hovered = self.render_ctx.hit_test(col, row);
                     self.engine.update_hover(self.tab_id, hovered);
                 }
             }
             MouseEventKind::ScrollDown => {
-                if self.inspector_open {
+                if self.engine.capabilities().has_open_file_picker() {
+                    self.engine
+                        .capabilities()
+                        .with_file_picker_modal_mut(|m| m.move_down());
+                } else if self.inspector_open {
                     self.inspector_scroll = self.inspector_scroll.saturating_add(3);
-                } else if rect_contains(self.content_area, col, row) {
+                } else if !self.render_ctx.modal_active && rect_contains(self.content_area, col, row)
+                {
                     let max_s = self.render_ctx.max_scroll;
                     self.session_mut().scroll_by(3, max_s);
                 }
             }
             MouseEventKind::ScrollUp => {
-                if self.inspector_open {
+                if self.engine.capabilities().has_open_file_picker() {
+                    self.engine
+                        .capabilities()
+                        .with_file_picker_modal_mut(|m| m.move_up());
+                } else if self.inspector_open {
                     self.inspector_scroll = self.inspector_scroll.saturating_sub(3);
-                } else if rect_contains(self.content_area, col, row) {
+                } else if !self.render_ctx.modal_active && rect_contains(self.content_area, col, row)
+                {
                     let max_s = self.render_ctx.max_scroll;
                     self.session_mut().scroll_by(-3, max_s);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                // 0. Interactive File Picker modal swallows background clicks.
+                if self.engine.capabilities().has_open_file_picker() {
+                    return;
+                }
+
                 // 1. Dialog overlay button clicks
                 if let Some(dialog) = self.session().active_dialog.clone() {
                     if self
@@ -748,6 +963,7 @@ impl ShowcaseController {
                     .map(str::to_owned)
                 {
                     self.engine.trigger_lifecycle_action(self.tab_id, &action);
+                    self.sync_current_route_from_session();
                     return;
                 }
 
@@ -760,7 +976,21 @@ impl ShowcaseController {
                     }
                 }
 
-                // 8. Interactive VML content widget clicks
+                // 8a. Stepper `[-]` (-1) and `[+]` (+1) button clicks
+                if let Some((node_id, delta)) = self.render_ctx.hit_test_stepper(col, row) {
+                    self.focus_area = ShellFocus::Content;
+                    self.session_mut().focused_node = Some(node_id);
+                    self.engine.dispatch_input(
+                        self.tab_id,
+                        FyreInputEvent::FocusChanged {
+                            node_id: Some(node_id),
+                        },
+                    );
+                    let _ = self.adjust_numeric_control(node_id, delta);
+                    return;
+                }
+
+                // 8b. Interactive VML content widget clicks
                 if let Some(node_id) = self.render_ctx.hit_test(col, row) {
                     self.focus_area = ShellFocus::Content;
                     self.session_mut().focused_node = Some(node_id);
@@ -770,7 +1000,34 @@ impl ShowcaseController {
                             node_id: Some(node_id),
                         },
                     );
-                    self.activate_node(node_id);
+                    if self.is_text_input(node_id) {
+                        // Clicking a text input focuses it and positions the cursor at end without mutating text.
+                        let len = self
+                            .session()
+                            .store
+                            .node(node_id)
+                            .map(|n| {
+                                n.control_state
+                                    .as_ref()
+                                    .and_then(FyreControlState::as_text)
+                                    .unwrap_or_else(|| n.attr("value").unwrap_or(""))
+                                    .chars()
+                                    .count()
+                            })
+                            .unwrap_or(0);
+                        self.session_mut().set_text_cursor(node_id, len);
+                    } else if self.is_select(node_id) {
+                        self.cycle_select_control(node_id, 1);
+                    } else if self
+                        .session()
+                        .store
+                        .node(node_id)
+                        .is_some_and(|n| n.tag == "Stepper")
+                    {
+                        // Clicking on a stepper label focuses it; `[-]` / `[+]` clicks are handled in step 8a.
+                    } else {
+                        self.activate_node(node_id);
+                    }
                 }
             }
             _ => {}
@@ -883,72 +1140,276 @@ impl ShowcaseController {
         self.session().store.node(node_id).is_some_and(|n| {
             matches!(
                 n.tag.as_str(),
-                "TextInput" | "Input" | "TextField" | "SearchBar"
+                "TextInput" | "Input" | "TextField" | "TextArea" | "SearchBar"
             )
         })
     }
 
-    fn type_char_into_input(&mut self, node_id: FyreNodeId, ch: char) {
-        let Some((attr_id, mut current)) = self.session().store.node(node_id).map(|n| {
-            let val = match &n.control_state {
-                Some(FyreControlState::Text(s)) => s.clone(),
-                _ => n.attr("value").unwrap_or("").to_owned(),
-            };
+    fn is_multiline_input(&self, node_id: FyreNodeId) -> bool {
+        self.session()
+            .store
+            .node(node_id)
+            .is_some_and(|n| n.tag == "TextArea")
+    }
+
+    fn is_select(&self, node_id: FyreNodeId) -> bool {
+        self.session()
+            .store
+            .node(node_id)
+            .is_some_and(|n| n.tag == "Select")
+    }
+
+    fn read_text_input(&self, node_id: FyreNodeId) -> Option<(String, String)> {
+        self.session().store.node(node_id).map(|n| {
+            let val = n
+                .control_state
+                .as_ref()
+                .and_then(FyreControlState::as_text)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    n.attr("value")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if n.tag == "TextArea" {
+                                self.session().store.text_content(node_id)
+                            } else {
+                                String::new()
+                            }
+                        })
+                });
             (n.id_attr().unwrap_or("").to_owned(), val)
-        }) else {
+        })
+    }
+
+    fn insert_text_at_cursor(&mut self, node_id: FyreNodeId, text: &str) {
+        let Some((attr_id, current)) = self.read_text_input(node_id) else {
             return;
         };
-        current.push(ch);
-        self.apply_control_edit(node_id, &attr_id, FyreControlState::Text(current));
+        let mut chars: Vec<char> = current.chars().collect();
+        let cursor = self.session().text_cursor_for(node_id, chars.len());
+        let insert_chars: Vec<char> = text.chars().collect();
+        let inserted = insert_chars.len();
+        chars.splice(cursor..cursor, insert_chars);
+        let next_cursor = cursor + inserted;
+        self.session_mut().set_text_cursor(node_id, next_cursor);
+        let next_val: String = chars.into_iter().collect();
+        let pos_i32 = i32::try_from(next_cursor).ok();
+        self.apply_control_edit(
+            node_id,
+            &attr_id,
+            FyreControlState::text_with_selection(next_val, pos_i32, pos_i32),
+        );
     }
 
     fn backspace_input(&mut self, node_id: FyreNodeId) {
-        let Some((attr_id, mut current)) = self.session().store.node(node_id).map(|n| {
-            let val = match &n.control_state {
-                Some(FyreControlState::Text(s)) => s.clone(),
-                _ => n.attr("value").unwrap_or("").to_owned(),
-            };
-            (n.id_attr().unwrap_or("").to_owned(), val)
+        let Some((attr_id, current)) = self.read_text_input(node_id) else {
+            return;
+        };
+        let mut chars: Vec<char> = current.chars().collect();
+        let cursor = self.session().text_cursor_for(node_id, chars.len());
+        if cursor == 0 {
+            return;
+        }
+        chars.remove(cursor - 1);
+        let next_cursor = cursor - 1;
+        self.session_mut().set_text_cursor(node_id, next_cursor);
+        let next_val: String = chars.into_iter().collect();
+        let pos_i32 = i32::try_from(next_cursor).ok();
+        self.apply_control_edit(
+            node_id,
+            &attr_id,
+            FyreControlState::text_with_selection(next_val, pos_i32, pos_i32),
+        );
+    }
+
+    fn delete_input(&mut self, node_id: FyreNodeId) {
+        let Some((attr_id, current)) = self.read_text_input(node_id) else {
+            return;
+        };
+        let mut chars: Vec<char> = current.chars().collect();
+        let cursor = self.session().text_cursor_for(node_id, chars.len());
+        if cursor >= chars.len() {
+            return;
+        }
+        chars.remove(cursor);
+        self.session_mut().set_text_cursor(node_id, cursor);
+        let next_val: String = chars.into_iter().collect();
+        let pos_i32 = i32::try_from(cursor).ok();
+        self.apply_control_edit(
+            node_id,
+            &attr_id,
+            FyreControlState::text_with_selection(next_val, pos_i32, pos_i32),
+        );
+    }
+
+    fn move_text_cursor(&mut self, node_id: FyreNodeId, delta: isize) {
+        let Some((_, current)) = self.read_text_input(node_id) else {
+            return;
+        };
+        let len = current.chars().count();
+        let cursor = self.session().text_cursor_for(node_id, len);
+        let next = if delta < 0 {
+            cursor.saturating_sub(delta.unsigned_abs())
+        } else {
+            cursor.saturating_add(delta.unsigned_abs()).min(len)
+        };
+        self.session_mut().set_text_cursor(node_id, next);
+    }
+
+    fn set_text_cursor_edge(&mut self, node_id: FyreNodeId, to_end: bool) {
+        let Some((_, current)) = self.read_text_input(node_id) else {
+            return;
+        };
+        let pos = if to_end { current.chars().count() } else { 0 };
+        self.session_mut().set_text_cursor(node_id, pos);
+    }
+
+    fn cycle_select_control(&mut self, node_id: FyreNodeId, delta: isize) {
+        let Some((attr_id, options, current_val)) = self.session().store.node(node_id).map(|n| {
+            let mut opts: Vec<String> = Vec::new();
+            for &cid in &n.children {
+                if let Some(child) = self.session().store.node(cid)
+                    && child.kind == fyre_bridge::FyreNodeKind::Element
+                    && child.tag == "Option"
+                {
+                    let val = child
+                        .attr("value")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| self.session().store.text_content(child.id).trim().to_owned());
+                    opts.push(val);
+                }
+            }
+            if opts.is_empty()
+                && let Some(raw_opts) = n.attr("options")
+            {
+                for item in raw_opts.split(',') {
+                    let t = item.trim();
+                    if !t.is_empty() {
+                        opts.push(t.to_owned());
+                    }
+                }
+            }
+            let cur = n
+                .control_state
+                .as_ref()
+                .and_then(FyreControlState::as_selection)
+                .filter(|s| !s.is_empty())
+                .or_else(|| n.attr("selected"))
+                .or_else(|| n.attr("value"))
+                .unwrap_or("")
+                .to_owned();
+            (n.id_attr().unwrap_or("").to_owned(), opts, cur)
         }) else {
             return;
         };
-        current.pop();
-        self.apply_control_edit(node_id, &attr_id, FyreControlState::Text(current));
+        if options.is_empty() {
+            return;
+        }
+        let cur_idx = options
+            .iter()
+            .position(|o| o == &current_val)
+            .unwrap_or(0);
+        let len = options.len();
+        let next_idx = if delta >= 0 {
+            (cur_idx + (delta.unsigned_abs() % len)) % len
+        } else {
+            (cur_idx + len - (delta.unsigned_abs() % len)) % len
+        };
+        let next_val = options[next_idx].clone();
+        self.apply_control_edit(node_id, &attr_id, FyreControlState::Selection(next_val.clone()));
+        self.engine.host_mut().emit_ops(
+            self.tab_id,
+            vec![RenderOp::SetAttribute {
+                node_id,
+                name: "selected".to_owned(),
+                value: next_val,
+            }],
+        );
+        self.engine.poll_events();
     }
 
     fn adjust_numeric_control(&mut self, node_id: FyreNodeId, delta: i64) -> bool {
-        let Some((tag, attr_id)) = self
-            .session()
-            .store
-            .node(node_id)
-            .map(|n| (n.tag.clone(), n.id_attr().unwrap_or("").to_owned()))
+        let Some((tag, attr_id, current, min, max, step)) =
+            self.session().store.node(node_id).map(|n| {
+                let id_str = n.id_attr().unwrap_or("").to_owned();
+                let default_min = if id_str == "form-replicas" { 1.0 } else { 0.0 };
+                let default_max = if id_str == "form-replicas" { 32.0 } else { 100.0 };
+                let min = n
+                    .control_state
+                    .as_ref()
+                    .and_then(FyreControlState::min)
+                    .or_else(|| n.attr("min").and_then(|s| s.trim().parse::<f64>().ok()))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(default_min);
+                let max = n
+                    .control_state
+                    .as_ref()
+                    .and_then(FyreControlState::max)
+                    .or_else(|| n.attr("max").and_then(|s| s.trim().parse::<f64>().ok()))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(default_max)
+                    .max(min);
+                let step = n
+                    .control_state
+                    .as_ref()
+                    .and_then(FyreControlState::step)
+                    .or_else(|| n.attr("step").and_then(|s| s.trim().parse::<f64>().ok()))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0);
+                let cur = n
+                    .control_state
+                    .as_ref()
+                    .and_then(FyreControlState::as_number)
+                    .or_else(|| n.attr("value").and_then(|s| s.trim().parse::<f64>().ok()))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(min);
+                (n.tag.clone(), id_str, cur, min, max, step)
+            })
         else {
             return false;
         };
         if !matches!(tag.as_str(), "Stepper" | "Slider") {
             return false;
         }
-        if attr_id == "form-replicas" {
-            let next = if let Ok(mut st) = self.state.lock() {
-                st.form_replicas = (st.form_replicas + delta).clamp(1, 32);
-                st.form_replicas
-            } else {
-                1
-            };
-            #[allow(clippy::cast_precision_loss)]
-            self.apply_control_edit(node_id, &attr_id, FyreControlState::Number(next as f64));
-            return true;
-        }
-        false
+        #[allow(clippy::cast_precision_loss)]
+        let next = (current + (delta as f64) * step).clamp(min, max);
+        self.apply_control_edit(
+            node_id,
+            &attr_id,
+            FyreControlState::number_with_bounds(next, Some(min), Some(max), Some(step)),
+        );
+        self.engine.host_mut().emit_ops(
+            self.tab_id,
+            vec![RenderOp::SetAttribute {
+                node_id,
+                name: "value".to_owned(),
+                value: if (next.fract()).abs() < 1e-6 {
+                    format!("{next:.0}")
+                } else {
+                    format!("{next:.2}")
+                },
+            }],
+        );
+        self.engine.poll_events();
+        true
     }
 
     fn apply_control_edit(&mut self, node_id: FyreNodeId, attr_id: &str, state: FyreControlState) {
         if let Ok(mut st) = self.state.lock() {
             match (attr_id, &state) {
-                ("form-username", FyreControlState::Text(v)) => st.form_username.clone_from(v),
-                ("form-password", FyreControlState::Text(v)) => st.form_password.clone_from(v),
+                (
+                    "form-username",
+                    FyreControlState::Text(v) | FyreControlState::TextWithSelection { value: v, .. },
+                ) => st.form_username.clone_from(v),
+                (
+                    "form-password",
+                    FyreControlState::Text(v) | FyreControlState::TextWithSelection { value: v, .. },
+                ) => st.form_password.clone_from(v),
                 ("form-subscribe", FyreControlState::Bool(b)) => st.form_subscribe = *b,
-                ("form-replicas", FyreControlState::Number(n)) => {
+                (
+                    "form-replicas",
+                    FyreControlState::Number(n) | FyreControlState::NumberWithBounds { value: n, .. },
+                ) => {
                     #[allow(clippy::cast_possible_truncation)]
                     {
                         st.form_replicas = n.round() as i64;
@@ -1024,6 +1485,17 @@ impl ShowcaseController {
     }
 
     fn activate_node(&mut self, node_id: FyreNodeId) {
+        // Keyboard-focused VML §5 lifecycle overlay action button (Retry / Go Back).
+        if let Some(action) = self
+            .render_ctx
+            .lifecycle_action_for_node(node_id)
+            .map(str::to_owned)
+        {
+            self.engine.trigger_lifecycle_action(self.tab_id, &action);
+            self.sync_current_route_from_session();
+            return;
+        }
+
         let Some((attr_id, tag, action_attr)) = self.session().store.node(node_id).map(|n| {
             (
                 n.id_attr().unwrap_or("").to_owned(),
@@ -1037,6 +1509,7 @@ impl ShowcaseController {
         // Built-in local lifecycle action button.
         if let Some(action) = action_attr {
             self.engine.trigger_lifecycle_action(self.tab_id, &action);
+            self.sync_current_route_from_session();
             return;
         }
 
@@ -1105,7 +1578,7 @@ impl ShowcaseController {
                     .map(|s| !s.controls_dark_sync)
                     .unwrap_or(true);
                 self.apply_control_edit(node_id, "ctrl-toggle-sync", FyreControlState::Bool(next));
-                self.engine.reload(self.tab_id);
+                self.sync_controls_state_dom(Some((node_id, next)));
             }
             "ctrl-check-notify" => {
                 let next = self
@@ -1114,25 +1587,14 @@ impl ShowcaseController {
                     .map(|s| !s.controls_notifications)
                     .unwrap_or(true);
                 self.apply_control_edit(node_id, "ctrl-check-notify", FyreControlState::Bool(next));
-                self.engine.reload(self.tab_id);
+                self.sync_controls_state_dom(Some((node_id, next)));
             }
-            "ctrl-radio-braille" => {
+            "ctrl-radio-braille" | "ctrl-radio-halfblock" | "ctrl-radio-dot" => {
+                let marker = attr_id.trim_start_matches("ctrl-radio-").to_owned();
                 if let Ok(mut st) = self.state.lock() {
-                    st.controls_radio = "braille".to_owned();
+                    st.controls_radio = marker;
                 }
-                self.engine.reload(self.tab_id);
-            }
-            "ctrl-radio-halfblock" => {
-                if let Ok(mut st) = self.state.lock() {
-                    st.controls_radio = "halfblock".to_owned();
-                }
-                self.engine.reload(self.tab_id);
-            }
-            "ctrl-radio-dot" => {
-                if let Ok(mut st) = self.state.lock() {
-                    st.controls_radio = "dot".to_owned();
-                }
-                self.engine.reload(self.tab_id);
+                self.sync_controls_state_dom(None);
             }
             "ctrl-dlg-alert" => {
                 self.engine.host_mut().request_dialog(
@@ -1183,29 +1645,81 @@ impl ShowcaseController {
                 self.engine.reload(self.tab_id);
             }
 
-            // 08 Collections
+            // 08 Collections (atomic DOM mutations — preserves focus!)
             "tab-overview" | "tab-metrics" | "tab-protocol" => {
                 let val = attr_id.trim_start_matches("tab-").to_owned();
                 if let Ok(mut st) = self.state.lock() {
-                    st.collections_active_tab = val;
+                    st.collections_active_tab.clone_from(&val);
                 }
-                self.engine.reload(self.tab_id);
+                let tab_body = match val.as_str() {
+                    "metrics" => "Metrics Tab: 0.14ms median commit diff · 100% interned VSS style sharing · 0 allocations on unchanged subtrees.",
+                    "protocol" => "Protocol Tab: Negotiates Accept: text/ratatui+vml and consumes text/ratatui+vss stylesheets with RFC 9110 parameters.",
+                    _ => "Overview Tab: Native Ratatui ListState + TableState + Tabs rendered from declarative VML elements.",
+                };
+                let mut ops = Vec::new();
+                if let Some(tabs) = self.session().store.find_by_attr_id("col-tabs") {
+                    ops.push(RenderOp::SetAttribute {
+                        node_id: tabs.id,
+                        name: "selected".to_owned(),
+                        value: val,
+                    });
+                }
+                if let Some(content) = self.session().store.find_by_attr_id("col-tab-content") {
+                    ops.push(RenderOp::SetText {
+                        node_id: content.id,
+                        text: tab_body.to_owned(),
+                    });
+                }
+                if !ops.is_empty() {
+                    self.engine.host_mut().emit_ops(self.tab_id, ops);
+                    self.engine.poll_events();
+                }
             }
             "list-item-0" | "list-item-1" | "list-item-2" | "list-item-3" => {
-                if let Ok(idx) = attr_id.trim_start_matches("list-item-").parse::<usize>()
-                    && let Ok(mut st) = self.state.lock()
-                {
-                    st.collections_list_selected = idx;
+                if let Ok(idx) = attr_id.trim_start_matches("list-item-").parse::<usize>() {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.collections_list_selected = idx;
+                    }
+                    if let Some(list_id) = self
+                        .session()
+                        .store
+                        .find_by_attr_id("col-list")
+                        .map(|n| n.id)
+                    {
+                        self.engine.host_mut().emit_ops(
+                            self.tab_id,
+                            vec![RenderOp::SetAttribute {
+                                node_id: list_id,
+                                name: "selected".to_owned(),
+                                value: idx.to_string(),
+                            }],
+                        );
+                        self.engine.poll_events();
+                    }
                 }
-                self.engine.reload(self.tab_id);
             }
             "tbl-row-0" | "tbl-row-1" | "tbl-row-2" | "tbl-row-3" => {
-                if let Ok(idx) = attr_id.trim_start_matches("tbl-row-").parse::<usize>()
-                    && let Ok(mut st) = self.state.lock()
-                {
-                    st.collections_table_selected = idx;
+                if let Ok(idx) = attr_id.trim_start_matches("tbl-row-").parse::<usize>() {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.collections_table_selected = idx;
+                    }
+                    if let Some(tbl_id) = self
+                        .session()
+                        .store
+                        .find_by_attr_id("col-table")
+                        .map(|n| n.id)
+                    {
+                        self.engine.host_mut().emit_ops(
+                            self.tab_id,
+                            vec![RenderOp::SetAttribute {
+                                node_id: tbl_id,
+                                name: "selected".to_owned(),
+                                value: idx.to_string(),
+                            }],
+                        );
+                        self.engine.poll_events();
+                    }
                 }
-                self.engine.reload(self.tab_id);
             }
 
             // 09 Charts & Canvas
@@ -1255,23 +1769,43 @@ impl ShowcaseController {
 
             // 10 Animations
             "anim-toggle" => {
-                if let Ok(mut st) = self.state.lock() {
+                let running = if let Ok(mut st) = self.state.lock() {
                     st.anim_running = !st.anim_running;
+                    st.anim_running
+                } else {
+                    true
+                };
+                let mut ops = Vec::new();
+                if let Some(btn) = self.session().store.find_by_attr_id("anim-toggle") {
+                    ops.push(RenderOp::SetText {
+                        node_id: btn.id,
+                        text: if running { "Pause Motion" } else { "Resume Motion" }.to_owned(),
+                    });
                 }
-                self.engine.reload(self.tab_id);
+                for cid in ["anim-wave-1", "anim-wave-2", "anim-orbit-1"] {
+                    if let Some(n) = self.session().store.find_by_attr_id(cid) {
+                        ops.push(RenderOp::SetAttribute {
+                            node_id: n.id,
+                            name: "animate".to_owned(),
+                            value: if running { "true" } else { "false" }.to_owned(),
+                        });
+                    }
+                }
+                if !ops.is_empty() {
+                    self.engine.host_mut().emit_ops(self.tab_id, ops);
+                    self.engine.poll_events();
+                }
             }
             "anim-step" => {
-                if let Ok(mut st) = self.state.lock() {
-                    st.anim_step_offset = st.anim_step_offset.saturating_add(5);
-                }
-                for _ in 0..5 {
-                    self.session_mut().advance_tick();
-                }
-                let t = self.session().tick;
+                let next_tick = self.session().tick.wrapping_add(5);
+                self.session_mut().tick = next_tick;
                 if let Ok(mut guard) = self.anim_tick.lock() {
-                    *guard = t;
+                    *guard = next_tick;
                 }
-                self.engine.reload(self.tab_id);
+                self.sync_animations_dom();
+                for _ in 0..5 {
+                    self.session_mut().advance_numeric_transitions();
+                }
             }
             "anim-reset" => {
                 if let Ok(mut st) = self.state.lock() {
@@ -1282,7 +1816,8 @@ impl ShowcaseController {
                 if let Ok(mut guard) = self.anim_tick.lock() {
                     *guard = 0;
                 }
-                self.engine.reload(self.tab_id);
+                self.sync_animations_dom();
+                self.session_mut().advance_numeric_transitions();
             }
 
             // 11 Navigation & Modals
@@ -1299,14 +1834,22 @@ impl ShowcaseController {
                 self.navigate_subroute("/navigation/detail-2");
             }
             "nav-go-back" => {
-                self.engine.go_back(self.tab_id);
-                self.sync_nav_depth_snapshot();
-                self.engine.reload(self.tab_id);
+                if self.engine.go_back(self.tab_id) {
+                    self.sync_nav_depth_snapshot();
+                    self.sync_current_route_from_session();
+                    if self.current_route == ShowcaseRoute::Navigation {
+                        self.engine.reload(self.tab_id);
+                    }
+                }
             }
             "nav-pop-root" => {
-                self.engine.pop_to_root(self.tab_id);
-                self.sync_nav_depth_snapshot();
-                self.engine.reload(self.tab_id);
+                if self.engine.pop_to_root(self.tab_id) {
+                    self.sync_nav_depth_snapshot();
+                    self.sync_current_route_from_session();
+                    if self.current_route == ShowcaseRoute::Navigation {
+                        self.engine.reload(self.tab_id);
+                    }
+                }
             }
             "nav-open-modal" => {
                 if let Ok(mut st) = self.state.lock() {
@@ -1453,22 +1996,90 @@ impl ShowcaseController {
                 }
                 self.engine.reload(self.tab_id);
             }
-            _ => {
-                let _ = tag;
+            _ => match tag.as_str() {
+                "Select" => self.cycle_select_control(node_id, 1),
+                "Stepper" | "Slider" => {
+                    let _ = self.adjust_numeric_control(node_id, 1);
+                }
+                "Checkbox" | "Toggle" | "Switch" => {
+                    let current = self
+                        .session()
+                        .store
+                        .node(node_id)
+                        .and_then(|n| {
+                            n.control_state
+                                .as_ref()
+                                .and_then(FyreControlState::as_bool)
+                                .or_else(|| {
+                                    n.attr("checked")
+                                        .map(fyre_bridge::vml_parser::parse_bool_attr)
+                                })
+                        })
+                        .unwrap_or(false);
+                    self.apply_control_edit(node_id, &attr_id, FyreControlState::Bool(!current));
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn sync_controls_state_dom(&mut self, toggled_bool: Option<(FyreNodeId, bool)>) {
+        let (sync, notify, radio) = self
+            .state
+            .lock()
+            .map(|st| {
+                (
+                    st.controls_dark_sync,
+                    st.controls_notifications,
+                    st.controls_radio.clone(),
+                )
+            })
+            .unwrap_or((true, true, "braille".to_owned()));
+
+        let mut ops = Vec::new();
+        if let Some((nid, checked)) = toggled_bool {
+            ops.push(RenderOp::SetAttribute {
+                node_id: nid,
+                name: "checked".to_owned(),
+                value: if checked { "true" } else { "false" }.to_owned(),
+            });
+        }
+        for (id_attr, val) in [
+            ("ctrl-radio-braille", "braille"),
+            ("ctrl-radio-halfblock", "halfblock"),
+            ("ctrl-radio-dot", "dot"),
+        ] {
+            if let Some(n) = self.session().store.find_by_attr_id(id_attr) {
+                ops.push(RenderOp::SetAttribute {
+                    node_id: n.id,
+                    name: "selected".to_owned(),
+                    value: if radio == val { "true" } else { "false" }.to_owned(),
+                });
             }
+        }
+        if let Some(n) = self.session().store.find_by_attr_id("ctrl-states-text") {
+            ops.push(RenderOp::SetText {
+                node_id: n.id,
+                text: format!("States: sync={sync} · alerts={notify} · marker={radio}"),
+            });
+        }
+        if !ops.is_empty() {
+            self.engine.host_mut().emit_ops(self.tab_id, ops);
+            self.engine.poll_events();
         }
     }
 
     fn mutate_counter(&mut self, delta: i64, label: &str) {
         let start = Instant::now();
-        let (count, ops_count) = if let Ok(mut st) = self.state.lock() {
+        let (count, ops_count, history_text) = if let Ok(mut st) = self.state.lock() {
             st.counter += delta;
             st.counter_ops += 1;
             let c = st.counter;
             let o = st.counter_ops;
             st.counter_history
                 .push(format!("Op #{o}: {label} → count={c}"));
-            (c, o)
+            let log_text = format_counter_history_lines(&st.counter_history);
+            (c, o, log_text)
         } else {
             return;
         };
@@ -1478,6 +2089,12 @@ impl ShowcaseController {
             ops.push(RenderOp::SetText {
                 node_id: n.id,
                 text: format!("Count: {count}"),
+            });
+        }
+        if let Some(n) = self.session().store.find_by_attr_id("counter-log-text") {
+            ops.push(RenderOp::SetText {
+                node_id: n.id,
+                text: history_text,
             });
         }
         if !ops.is_empty() {
@@ -1545,7 +2162,13 @@ impl ShowcaseController {
             ops.push(RenderOp::SetAttribute {
                 node_id: card.id,
                 name: "class".to_owned(),
-                value: class_str,
+                value: class_str.clone(),
+            });
+        }
+        if let Some(cls_span) = self.session().store.find_by_attr_id("vss-classes-text") {
+            ops.push(RenderOp::SetText {
+                node_id: cls_span.id,
+                text: class_str,
             });
         }
         if let Some(txt) = self.session().store.find_by_attr_id("vss-reset-text") {
@@ -1615,6 +2238,25 @@ impl ShowcaseController {
             guard.clear();
         }
         self.engine.reload(self.tab_id);
+
+        // Immediately harvest live render-time diagnostics from the newly loaded faulted VML
+        // so the "Live Diagnostics Stream" panel populates on the very first rendered frame.
+        let probe_rect = Rect::new(0, 0, 100, 30);
+        let mut probe_buf = Buffer::empty(probe_rect);
+        let mut probe_ctx = RenderContext::default();
+        render_session_to_buffer(&mut probe_buf, probe_rect, self.session(), &mut probe_ctx);
+        let harvested = probe_ctx.diagnostics;
+        self.session_mut().store.set_render_diagnostics(harvested);
+
+        let all = self.session().store.all_diagnostics();
+        let summaries: Vec<String> = all
+            .iter()
+            .map(|d| format!("[{}] {}", d.code, d.message))
+            .collect();
+        if let Ok(mut guard) = self.latest_diags.lock() {
+            *guard = summaries.clone();
+        }
+        self.sync_resiliency_diagnostics_dom(&summaries);
     }
 
     /// Executes 200 live atomic `RenderOp::SetText` commits across 20 DOM rows, measuring real
@@ -1675,6 +2317,7 @@ impl ShowcaseController {
             st.bench_rows = latest_row_texts;
         }
 
+        let mut summary_ops = Vec::new();
         if let Some(summary_id) = self
             .session()
             .store
@@ -1683,15 +2326,26 @@ impl ShowcaseController {
         {
             #[allow(clippy::cast_precision_loss)]
             let ops_sec = 200.0 / (total_us as f64 / 1_000_000.0);
-            self.engine.host_mut().emit_ops(
-                self.tab_id,
-                vec![RenderOp::SetText {
-                    node_id: summary_id,
-                    text: format!(
-                        "Ops: 200 · Total: {total_us} µs · p50: {p50} µs · p95: {p95} µs · Max: {max_us} µs · {ops_sec:.0} ops/s"
-                    ),
-                }],
-            );
+            summary_ops.push(RenderOp::SetText {
+                node_id: summary_id,
+                text: format!(
+                    "Ops: 200 · Total: {total_us} µs · p50: {p50} µs · p95: {p95} µs · Max: {max_us} µs · {ops_sec:.0} ops/s"
+                ),
+            });
+        }
+        if let Some(badge_id) = self
+            .session()
+            .store
+            .find_by_attr_id("bench-runs-badge")
+            .map(|n| n.id)
+        {
+            summary_ops.push(RenderOp::SetText {
+                node_id: badge_id,
+                text: format!("RUNS: {run_num}"),
+            });
+        }
+        if !summary_ops.is_empty() {
+            self.engine.host_mut().emit_ops(self.tab_id, summary_ops);
             self.engine.poll_events();
         }
     }

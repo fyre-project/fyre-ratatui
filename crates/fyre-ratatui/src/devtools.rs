@@ -22,6 +22,7 @@ pub struct DevToolsSnapshot {
     pub diagnostics: Vec<FyreDiagnostic>,
     pub geometry: Option<Arc<GeometrySnapshot>>,
     pub highlighted_node: Option<FyreNodeId>,
+    pub highlight_version: u64,
     pub info: FyreDevToolsInfo,
 }
 
@@ -88,6 +89,7 @@ impl FyreDevToolsServer {
             diagnostics: Vec::new(),
             geometry: None,
             highlighted_node: None,
+            highlight_version: 0,
             info: host_info.clone(),
         }));
         let running = Arc::new(AtomicBool::new(true));
@@ -158,7 +160,16 @@ impl FyreDevToolsServer {
     pub fn set_highlighted_node(&self, node_id: Option<FyreNodeId>) {
         if let Ok(mut guard) = self.state.write() {
             guard.highlighted_node = node_id;
+            guard.highlight_version = guard.highlight_version.wrapping_add(1);
         }
+    }
+
+    /// Returns `(latest_version, highlighted_node)` if a highlight update occurred since `seen_version`.
+    #[must_use]
+    pub fn highlight_update_since(&self, seen_version: u64) -> Option<(u64, Option<FyreNodeId>)> {
+        let guard = self.state.read().ok()?;
+        (guard.highlight_version != seen_version)
+            .then_some((guard.highlight_version, guard.highlighted_node))
     }
 
     /// Cleanly stops the background HTTP/JSON-RPC listener thread.
@@ -177,21 +188,81 @@ impl Drop for FyreDevToolsServer {
     }
 }
 
-fn handle_http_connection(stream: &mut TcpStream, state: &Arc<RwLock<DevToolsSnapshot>>) {
-    let mut buf = [0u8; 16_384];
-    let n = match stream.read(&mut buf) {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = req.lines();
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
-    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b.trim());
+const MAX_DEVTOOLS_REQUEST_BYTES: usize = 1024 * 1024;
 
-    let (status, resp_body) = match (method, path) {
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    loop {
+        if let Some(sep) = header_end
+            && raw.len() >= sep + 4 + content_length
+        {
+            break;
+        }
+        if raw.len() >= MAX_DEVTOOLS_REQUEST_BYTES {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(sep);
+                    let headers_str = String::from_utf8_lossy(&raw[..sep]);
+                    for line in headers_str.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                            && let Ok(len) = v.trim().parse::<usize>()
+                        {
+                            content_length = len.min(MAX_DEVTOOLS_REQUEST_BYTES);
+                        }
+                    }
+                    if raw.len() >= sep + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    if raw.is_empty() {
+        return None;
+    }
+    let sep = header_end.unwrap_or(raw.len());
+    let headers_str = String::from_utf8_lossy(&raw[..sep]);
+    let request_line = headers_str.lines().next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_owned();
+    let path = parts.next().unwrap_or("/").to_owned();
+    let body = if let Some(h_end) = header_end {
+        let body_start = h_end + 4;
+        let body_end = if content_length > 0 {
+            body_start.saturating_add(content_length).min(raw.len())
+        } else {
+            raw.len()
+        };
+        String::from_utf8_lossy(&raw[body_start..body_end])
+            .trim()
+            .to_owned()
+    } else {
+        String::new()
+    };
+    Some((method, path, body))
+}
+
+fn handle_http_connection(stream: &mut TcpStream, state: &Arc<RwLock<DevToolsSnapshot>>) {
+    let Some((method, path, body)) = read_http_request(stream) else {
+        return;
+    };
+
+    let (status, resp_body) = match (method.as_str(), path.as_str()) {
         ("GET", "/" | "/json") => {
             let info_json = state.read().map_or_else(
                 |_| "{}".to_owned(),
@@ -229,7 +300,7 @@ fn handle_http_connection(stream: &mut TcpStream, state: &Arc<RwLock<DevToolsSna
             ("200 OK", d)
         }
         ("GET", "/diagnostics") => ("200 OK", diagnostics_to_json(state)),
-        ("POST", "/rpc" | "/mcp") => ("200 OK", dispatch_json_rpc(body, state)),
+        ("POST", "/rpc" | "/mcp") => ("200 OK", dispatch_json_rpc(&body, state)),
         _ => ("404 Not Found", "{\"error\":\"not found\"}".to_owned()),
     };
 
@@ -302,6 +373,7 @@ fn dispatch_json_rpc(body: &str, state: &Arc<RwLock<DevToolsSnapshot>>) -> Strin
                 .map(FyreNodeId);
             if let Ok(mut guard) = state.write() {
                 guard.highlighted_node = nid;
+                guard.highlight_version = guard.highlight_version.wrapping_add(1);
             }
             let out_nid = nid.map_or_else(|| "null".to_owned(), |id| id.0.to_string());
             format!(

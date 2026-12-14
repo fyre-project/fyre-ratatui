@@ -11,6 +11,9 @@ fyre-bridge = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [[example]]
 name = "fyre_starter"
 path = "../../examples/fyre_starter.rs"

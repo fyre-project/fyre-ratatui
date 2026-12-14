@@ -33,9 +33,9 @@ pub mod style;
 pub mod testing;
 
 pub use capabilities::{
-    BellHapticsCapability, FyreCapability, FyreCapabilityRegistry, Osc52ClipboardCapability,
-    OscNotificationCapability, OscNotificationProtocol, TuiFilePickerCapability,
-    TuiFilePickerModal,
+    BellHapticsCapability, FILE_PICKER_CAPABILITY_ID, FyreCapability, FyreCapabilityRegistry,
+    Osc52ClipboardCapability, OscNotificationCapability, OscNotificationProtocol,
+    TuiFilePickerCapability, TuiFilePickerModal, canonical_capability_id,
 };
 pub use devtools::{DevToolsSnapshot, FyreDevToolsServer};
 pub use engine::{
@@ -43,14 +43,16 @@ pub use engine::{
 };
 pub use media::{
     CachedImageEntry, FyreImageBitmap, FyreImageCache, MAX_CACHED_IMAGE_BYTES, MAX_CACHED_IMAGES,
-    decode_image_bytes, generate_sample_bitmap, render_image_alt_fallback, resolve_system_icon,
+    decode_image_bytes, generate_sample_bitmap, render_image_alt_fallback,
+    render_image_loading_placeholder, resolve_system_icon,
 };
 pub use registry::{
     CustomWidgetRenderFn, FyreElementDescriptor, FyreElementRegistry, NativeFunctionCallback,
     SafeAttributes, ThrowingWidgetRenderFn, builtin_element_specs,
 };
 pub use renderer::{
-    RenderContext, centered_rect, rect_contains, render_session, render_session_to_buffer,
+    LIFECYCLE_NODE_ID_BASE, RenderContext, centered_rect, display_width, rect_contains,
+    render_session, render_session_to_buffer,
 };
 pub use runtime::{
     FyreDeepLinkRouter, FyreReachabilityMonitor, FyreRestorableSessionState,

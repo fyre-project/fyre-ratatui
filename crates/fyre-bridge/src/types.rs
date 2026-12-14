@@ -1386,7 +1386,7 @@ impl Default for FyreLifecycleTemplateStore {
 }
 
 impl FyreLifecycleTemplateStore {
-    /// Returns the default Tier 2 lifecycle disk cache directory (`~/.cache/fyre/lifecycle`).
+    /// Returns the default Tier 2 lifecycle disk cache directory (`~/.cache/fyre/ratatui/lifecycle`).
     #[must_use]
     pub fn default_cache_dir() -> PathBuf {
         if let Ok(explicit) = env::var("FYRE_LIFECYCLE_CACHE_DIR")
@@ -1397,14 +1397,18 @@ impl FyreLifecycleTemplateStore {
         if let Ok(xdg) = env::var("XDG_CACHE_HOME")
             && !xdg.trim().is_empty()
         {
-            return PathBuf::from(xdg).join("fyre").join("lifecycle");
+            return PathBuf::from(xdg).join("fyre").join("ratatui").join("lifecycle");
         }
         if let Ok(home) = env::var("HOME")
             && !home.trim().is_empty()
         {
-            return PathBuf::from(home).join(".cache").join("fyre").join("lifecycle");
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("fyre")
+                .join("ratatui")
+                .join("lifecycle");
         }
-        env::temp_dir().join("fyre-lifecycle-cache")
+        env::temp_dir().join("fyre-ratatui-lifecycle-cache")
     }
 
     /// Creates a new in-memory lifecycle template store pre-populated with Tier 4 built-ins.
@@ -1690,9 +1694,13 @@ impl FyreLifecycleTemplateStore {
             return;
         }
         let target = origin_cache_path(dir, origin);
-        let tmp = target.with_extension("json.tmp");
-        if fs::write(&tmp, payload.as_bytes()).is_ok() {
-            let _ = fs::rename(&tmp, &target);
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = target.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+        if fs::write(&tmp, payload.as_bytes()).is_ok()
+            && fs::rename(&tmp, &target).is_err()
+        {
+            let _ = fs::remove_file(&tmp);
         }
     }
 

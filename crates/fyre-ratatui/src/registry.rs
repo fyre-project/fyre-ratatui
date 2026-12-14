@@ -413,6 +413,23 @@ pub fn builtin_element_specs() -> Vec<FyreElementDefinitionSpec> {
             .with_form_control(FyreControlStateSchema::Text, "textbox")
             .with_events(&["input", "change", "ime"])
             .to_spec(),
+        FyreElementDescriptor::new("TextArea")
+            .with_observed_attributes(&[
+                "value",
+                "placeholder",
+                "rows",
+                "disabled",
+                "selectionStart",
+                "selectionEnd",
+            ])
+            .with_form_control(FyreControlStateSchema::Text, "textbox")
+            .with_events(&["input", "change", "ime"])
+            .to_spec(),
+        FyreElementDescriptor::new("Select")
+            .with_observed_attributes(&["selected", "value", "options", "label", "disabled"])
+            .with_form_control(FyreControlStateSchema::Selection, "combobox")
+            .with_events(&["change"])
+            .to_spec(),
         FyreElementDescriptor::new("Checkbox")
             .with_observed_attributes(&["checked", "label", "disabled"])
             .with_form_control(FyreControlStateSchema::Checked, "checkbox")

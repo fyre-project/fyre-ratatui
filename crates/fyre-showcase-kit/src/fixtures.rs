@@ -34,7 +34,7 @@ impl ResiliencyFault {
     }
 }
 
-/// Live reactive state backing all 14 interactive showcase routes.
+/// Live reactive state backing all 16 interactive showcase routes.
 #[derive(Debug, Clone)]
 pub struct ShowcaseState {
     // 01 Counter
@@ -217,17 +217,34 @@ fn wrap_vml(title: &str, extra_head: &str, body: &str) -> String {
     )
 }
 
-/// Route 01: `/counter` — Counter & Live Atomic Diffs.
+/// Formats the latest 5 counter mutation history entries for `#counter-log-text`.
 #[must_use]
-pub fn build_counter_vml(state: &ShowcaseState) -> String {
-    let history_items: String = state
-        .counter_history
+pub fn format_counter_history_lines(history: &[String]) -> String {
+    history
         .iter()
         .rev()
         .take(5)
-        .map(|entry| format!("        <Text class=\"muted\">• {}</Text>", xml_escape(entry)))
+        .map(|entry| format!("• {entry}"))
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+/// Computes the 3 normalized `[0.0, 1.0]` progress race ratios for `/animations` at `effective_tick`.
+#[must_use]
+pub fn animation_race_ratios(effective_tick: u64) -> (f64, f64, f64) {
+    #[allow(clippy::cast_precision_loss)]
+    let r1 = (((effective_tick + 14) % 40) as f64) / 39.0;
+    #[allow(clippy::cast_precision_loss)]
+    let r2 = ((((effective_tick.wrapping_mul(3) / 2) + 24) % 40) as f64) / 39.0;
+    #[allow(clippy::cast_precision_loss)]
+    let r3 = ((((effective_tick.wrapping_mul(2)) + 31) % 40) as f64) / 39.0;
+    (r1, r2, r3)
+}
+
+/// Route 01: `/counter` — Counter & Live Atomic Diffs.
+#[must_use]
+pub fn build_counter_vml(state: &ShowcaseState) -> String {
+    let history_text = xml_escape(&format_counter_history_lines(&state.counter_history));
 
     let latency_ms = {
         #[allow(clippy::cast_precision_loss)]
@@ -261,7 +278,7 @@ pub fn build_counter_vml(state: &ShowcaseState) -> String {
       </Block>
       <Block class="card" title="Recent Atomic Mutation Log">
         <VStack id="counter-log">
-{history_items}
+          <Text id="counter-log-text" class="muted">{history_text}</Text>
         </VStack>
       </Block>"#,
             count = state.counter,
@@ -399,7 +416,7 @@ pub fn build_vss_vml(state: &ShowcaseState, profile: &FyreClientProfile) -> Stri
       <Grid columns="2" gap="1">
         <Block id="vss-live-card" class="{class_str}" title="Live Nesting &amp; Cascade Target">
           <Heading>Live Class Cascade</Heading>
-          <Text>Classes: <Span style="fg(#fbbf24); bold()">{class_str}</Span></Text>
+          <Text>Classes: <Span id="vss-classes-text" style="fg(#fbbf24); bold()">{class_str}</Span></Text>
           <Text id="vss-reset-text" style="{inline_reset_style}">{reset_copy}</Text>
         </Block>
         <Block id="inline-layer-demo" class="attr-demo" data-accent="#a78bfa" title="@layer + attr() + @supports">
@@ -495,7 +512,7 @@ pub fn build_controls_vml(state: &ShowcaseState) -> String {
           <VStack gap="0">
             <Toggle id="ctrl-toggle-sync" checked="{sync}">Auto-Sync Profile on Resize</Toggle>
             <Checkbox id="ctrl-check-notify" checked="{notify}">Enable Diff Telemetry Alerts</Checkbox>
-            <Text class="muted">States: sync={sync} · alerts={notify}</Text>
+            <Text id="ctrl-states-text" class="muted">States: sync={sync} · alerts={notify} · marker={radio}</Text>
           </VStack>
         </Block>
         <Block class="card" title="Radio Group (Canvas Marker)">
@@ -517,6 +534,7 @@ pub fn build_controls_vml(state: &ShowcaseState) -> String {
             clicks = state.controls_clicks,
             sync = state.controls_dark_sync,
             notify = state.controls_notifications,
+            radio = xml_escape(&state.controls_radio),
             r_braille = radio_sel("braille"),
             r_half = radio_sel("halfblock"),
             r_dot = radio_sel("dot"),
@@ -539,7 +557,7 @@ pub fn build_forms_vml(state: &ShowcaseState) -> String {
             <TextInput id="form-username" label="Username" placeholder="Enter handle..." value="{user}" />
             <TextInput id="form-password" label="API Secret (Masked)" type="password" placeholder="Secret token..." value="{pass}" />
             <Checkbox id="form-subscribe" checked="{sub}">Subscribe to VML Release Notes</Checkbox>
-            <Stepper id="form-replicas" label="Cluster Replicas (←/→ or Enter)" value="{rep}" />
+            <Stepper id="form-replicas" label="Cluster Replicas" value="{rep}" min="1" max="32" step="1" />
             <HStack gap="1">
               <Button id="form-btn-reset" variant="danger">Reset Form</Button>
             </HStack>
@@ -646,7 +664,7 @@ pub fn build_collections_vml(state: &ShowcaseState) -> String {
         <List id="col-list" title="Selectable Services List" selected="{list_sel}">
           <ListItem id="list-item-0" value="0">fyre-bridge · VML/VSS Parser</ListItem>
           <ListItem id="list-item-1" value="1">fyre-ratatui · Native Renderer</ListItem>
-          <ListItem id="list-item-2" value="2">fyre-showcase-kit · 14 Routes</ListItem>
+          <ListItem id="list-item-2" value="2">fyre-showcase-kit · 16 Routes</ListItem>
           <ListItem id="list-item-3" value="3">fyre-showcase-cli · Crossterm Loop</ListItem>
         </List>
         <Table id="col-table" title="Ratatui Table (Stateful Highlight)" selected="{tbl_sel}" widths="34%,33%,33%">
@@ -667,7 +685,7 @@ pub fn build_collections_vml(state: &ShowcaseState) -> String {
           </Row>
           <Row id="tbl-row-2" value="2">
             <Cell>showcase-kit</Cell>
-            <Cell>14 Screens</Cell>
+            <Cell>16 Screens</Cell>
             <Cell>Live</Cell>
           </Row>
           <Row id="tbl-row-3" value="3">
@@ -739,7 +757,7 @@ pub fn build_charts_vml(state: &ShowcaseState) -> String {
 {bars_xml}
         </BarChart>
       </Grid>
-      <Canvas id="chart-canvas" title="Native Ratatui Braille Canvas (Shapes + Sine Wave)" xBounds="-100,100" yBounds="-50,50" style="height(9)">
+      <Canvas id="chart-canvas" title="Native Ratatui Canvas (Marker: {marker})" marker="{marker}" xBounds="-100,100" yBounds="-50,50" style="height(9)">
         <CanvasLine x1="-95" y1="0" x2="95" y2="0" color="#475569" />
         <CanvasRect x="-85" y="-36" width="44" height="28" color="#a78bfa" />
         <CanvasCircle x="58" y="0" radius="24" color="#4ade80" />
@@ -750,6 +768,7 @@ pub fn build_charts_vml(state: &ShowcaseState) -> String {
             mem = state.chart_mem,
             mem_pct = state.chart_mem * 100.0,
             phase = state.chart_wave_phase,
+            marker = xml_escape(&state.controls_radio),
         ),
     )
 }
@@ -758,12 +777,7 @@ pub fn build_charts_vml(state: &ShowcaseState) -> String {
 #[must_use]
 pub fn build_animations_vml(state: &ShowcaseState, tick: u64) -> String {
     let effective_tick = tick.wrapping_add(state.anim_step_offset);
-    #[allow(clippy::cast_precision_loss)]
-    let r1 = (((effective_tick + 14) % 40) as f64) / 39.0;
-    #[allow(clippy::cast_precision_loss)]
-    let r2 = ((((effective_tick.wrapping_mul(3) / 2) + 24) % 40) as f64) / 39.0;
-    #[allow(clippy::cast_precision_loss)]
-    let r3 = ((((effective_tick.wrapping_mul(2)) + 31) % 40) as f64) / 39.0;
+    let (r1, r2, r3) = animation_race_ratios(effective_tick);
 
     wrap_vml(
         "60fps Tick Motion & Waves",
@@ -774,7 +788,7 @@ pub fn build_animations_vml(state: &ShowcaseState, tick: u64) -> String {
           <Button id="anim-toggle" variant="primary">{toggle_lbl}</Button>
           <Button id="anim-step" variant="tonal">Step +5 Ticks</Button>
           <Button id="anim-reset" variant="secondary">Reset Race</Button>
-          <Spinner label="Live Tick #{effective_tick}" style="fg(#4ade80)" />
+          <Spinner id="anim-spinner" label="Live Tick #{effective_tick}" style="fg(#4ade80)" />
         </HStack>
       </Block>
       <Grid columns="2" gap="1">
@@ -789,23 +803,24 @@ pub fn build_animations_vml(state: &ShowcaseState, tick: u64) -> String {
         </Block>
         <Block class="card" title="Animated Progress Race">
           <VStack gap="0">
-            <LineGauge ratio="{r1:.2}" label="Alpha  {p1:.0}%" style="gauge_fg(#38bdf8)" />
-            <LineGauge ratio="{r2:.2}" label="Beta   {p2:.0}%" style="gauge_fg(#a78bfa)" />
-            <LineGauge ratio="{r3:.2}" label="Gamma  {p3:.0}%" style="gauge_fg(#4ade80)" />
+            <LineGauge id="anim-race-alpha" ratio="{r1:.2}" label="Alpha  {p1:.0}%" style="gauge_fg(#38bdf8)" />
+            <LineGauge id="anim-race-beta" ratio="{r2:.2}" label="Beta   {p2:.0}%" style="gauge_fg(#a78bfa)" />
+            <LineGauge id="anim-race-gamma" ratio="{r3:.2}" label="Gamma  {p3:.0}%" style="gauge_fg(#4ade80)" />
           </VStack>
         </Block>
       </Grid>
-      <Canvas id="anim-canvas" title="Live Braille Sine Wave + Orbital Trace" xBounds="-100,100" yBounds="-50,50" style="height(10)">
+      <Canvas id="anim-canvas" title="Live Braille Sine Wave + Orbital Trace" marker="{marker}" xBounds="-100,100" yBounds="-50,50" style="height(10)">
         <CanvasLine x1="-95" y1="0" x2="95" y2="0" color="#475569" />
-        <CanvasWave amplitude="34" frequency="0.07" phase="0.0" color="#38bdf8" animate="{animate}" />
-        <CanvasWave amplitude="22" frequency="0.11" phase="1.4" color="#a78bfa" animate="{animate}" />
-        <CanvasOrbit cx="0" cy="0" rx="68" ry="34" color="#4ade80" animate="{animate}" />
+        <CanvasWave id="anim-wave-1" amplitude="34" frequency="0.07" phase="0.0" color="#38bdf8" animate="{animate}" />
+        <CanvasWave id="anim-wave-2" amplitude="22" frequency="0.11" phase="1.4" color="#a78bfa" animate="{animate}" />
+        <CanvasOrbit id="anim-orbit-1" cx="0" cy="0" rx="68" ry="34" color="#4ade80" animate="{animate}" />
       </Canvas>"##,
             toggle_lbl = if state.anim_running { "Pause Motion" } else { "Resume Motion" },
             p1 = r1 * 100.0,
             p2 = r2 * 100.0,
             p3 = r3 * 100.0,
             animate = state.anim_running,
+            marker = xml_escape(&state.controls_radio),
         ),
     )
 }
@@ -978,16 +993,27 @@ pub fn build_resiliency_vml(state: &ShowcaseState, diag_count: usize, diag_lines
         }
     };
 
-    let diags_xml = if diag_lines.is_empty() {
-        r#"        <Text class="muted">No active diagnostics. Inject a fault above to observe live non-fatal isolation.</Text>"#.to_owned()
+    let (diags_class, diags_text) = if diag_lines.is_empty() {
+        (
+            "muted",
+            "No active diagnostics. Inject a fault above to observe live non-fatal isolation."
+                .to_owned(),
+        )
     } else {
-        diag_lines
-            .iter()
-            .take(5)
-            .map(|d| format!("        <Text class=\"warning\">! {}</Text>", xml_escape(d)))
-            .collect::<Vec<_>>()
-            .join("\n")
+        (
+            "warning",
+            diag_lines
+                .iter()
+                .take(5)
+                .map(|d| format!("! {d}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
     };
+    let diags_xml = format!(
+        "        <Text id=\"res-diag-stream\" class=\"{diags_class}\">{}</Text>",
+        xml_escape(&diags_text)
+    );
 
     wrap_vml(
         "Fault Isolation & Diagnostics Lab",
@@ -1001,7 +1027,7 @@ pub fn build_resiliency_vml(state: &ShowcaseState, diag_count: usize, diag_lines
           <Button id="res-fault-mod" variant="{v_mod}">Bad Modifier</Button>
           <Button id="res-fault-all" variant="{v_all}">All Faults</Button>
         </HStack>
-        <Text class="muted">Active Scenario: <Span style="fg(#fbbf24); bold()">{fault_lbl}</Span> · Live Diagnostics: <Span style="fg(#38bdf8); bold()">{diag_count}</Span></Text>
+        <Text class="muted">Active Scenario: <Span style="fg(#fbbf24); bold()">{fault_lbl}</Span> · Live Diagnostics: <Span id="res-diag-count" style="fg(#38bdf8); bold()">{diag_count}</Span></Text>
       </Block>
       <Block class="card" title="Fault Isolation Sandbox (Zero Panics)">
 {fault_markup}
@@ -1067,7 +1093,7 @@ pub fn build_benchmark_vml(state: &ShowcaseState) -> String {
         <HStack gap="1">
           <Button id="bench-run-200" variant="primary">Run 200-Op Burst</Button>
           <Button id="bench-reset" variant="secondary">Reset</Button>
-          <Badge variant="accent">RUNS: {runs}</Badge>
+          <Badge id="bench-runs-badge" variant="accent">RUNS: {runs}</Badge>
         </HStack>
         <Text id="bench-summary" class="success">Ops: {ops} · Total: {total_us} µs · p50: {p50} µs · p95: {p95} µs · Max: {max_us} µs · {throughput}</Text>
       </Block>

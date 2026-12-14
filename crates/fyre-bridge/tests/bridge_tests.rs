@@ -2074,3 +2074,57 @@ fn profile_osc11_colorfgbg_parsers_and_multi_tab_media_reeval() {
         assert_eq!(styles, &vec!["fg(black)".to_owned()]);
     }
 }
+
+#[test]
+fn ffi_trampolines_catch_panics_without_aborting_and_default_cache_dir_is_ratatui() {
+    use std::sync::Arc;
+
+    // 1. Default Tier 2 cache dir points at `fyre/ratatui/lifecycle` (unless env override set)
+    if std::env::var_os("FYRE_LIFECYCLE_CACHE_DIR").is_none() {
+        let dir = FyreLifecycleTemplateStore::default_cache_dir();
+        let norm = dir.to_string_lossy().replace('\\', "/");
+        assert!(
+            norm.ends_with("fyre/ratatui/lifecycle") || norm.ends_with("fyre-ratatui-lifecycle-cache"),
+            "unexpected default cache dir: {norm}"
+        );
+    }
+
+    // 2. Panicking capability hook, native function hook, dynamic route handler, and probe
+    //    are caught at every `unsafe extern "C"` FFI boundary without aborting the process.
+    let mut host = LocalVmlMockHost::default();
+    host.register_capability_id("panic.cap");
+    host.set_capability_hook(Some(Arc::new(|_id, _method, _payload| {
+        panic!("simulated panic in capability FFI callback");
+    })));
+    let cap_res = host.invoke_capability("panic.cap", "boom", "{}");
+    match cap_res {
+        Ok(json) => assert!(json.contains("panicked"), "expected error json, got {json}"),
+        Err(err) => assert!(!err.is_empty()),
+    }
+
+    host.set_native_function_hook(Some(Arc::new(|_tab, _node, _fn_name, _arg| {
+        panic!("simulated panic in native function FFI callback");
+    })));
+    let fn_res = host.invoke_native_function(fyre_bridge::FyreTabId(1), FyreNodeId(1), "boom", "{}");
+    match fn_res {
+        Ok(json) => assert!(json.contains("panicked"), "expected error json, got {json}"),
+        Err(err) => assert!(!err.is_empty()),
+    }
+
+    host.register_route("/panic-route", |_profile| {
+        panic!("simulated panic in dynamic route FFI callback");
+    });
+    let tab = host.create_tab(Some("/panic-route"));
+    assert!(tab.0 > 0);
+
+    let caps = FyreDialectCapabilities::empty("ratatui")
+        .with_signature_probe(|_stmt| panic!("simulated panic in VSS probe FFI callback"));
+    host.set_dialect_capabilities(caps);
+    host.register_static_route(
+        "/probe-panic",
+        r#"<vml><head><style type="text/ratatui+vss">@supports (foo(bar)) { Text { bold(); } }</style></head><body><Text>Safe</Text></body></vml>"#,
+    );
+    host.navigate(tab, "/probe-panic");
+    let snap = host.node_snapshot(tab).unwrap();
+    assert!(!snap.tag.is_empty());
+}

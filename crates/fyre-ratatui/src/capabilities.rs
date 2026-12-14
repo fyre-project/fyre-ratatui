@@ -2,7 +2,7 @@
 //! - [`Osc52ClipboardCapability`] (`"clipboard"`): OSC-52 terminal clipboard + in-memory buffer.
 //! - [`BellHapticsCapability`] (`"haptics"`): BEL (`\x07`) + visual flash flag.
 //! - [`OscNotificationCapability`] (`"notifications"`): OSC-9 / OSC-777 / OSC-99 terminal notifications.
-//! - [`TuiFilePickerCapability`] (`"file_picker"`): interactive TUI file browser modal + injectable test picker.
+//! - [`TuiFilePickerCapability`] (`"fyre.filePicker"`, alias `"file_picker"`): interactive TUI file browser modal + injectable test picker.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,9 +18,21 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 
+/// Canonical capability identifier for the built-in interactive TUI file picker (SPEC §8.2).
+pub const FILE_PICKER_CAPABILITY_ID: &str = "fyre.filePicker";
+
+/// Normalizes legacy/alias capability identifiers to their canonical IDs.
+#[must_use]
+pub fn canonical_capability_id(capability_id: &str) -> &str {
+    match capability_id {
+        "file_picker" | "file-picker" => FILE_PICKER_CAPABILITY_ID,
+        other => other,
+    }
+}
+
 /// Native device/terminal capability callable from VML/JS via `crane_mock_host_invoke_capability`.
 pub trait FyreCapability: Send + Sync {
-    /// Stable capability identifier (e.g., `"clipboard"`, `"haptics"`, `"notifications"`, `"file_picker"`).
+    /// Stable capability identifier (e.g., `"clipboard"`, `"haptics"`, `"notifications"`, `"fyre.filePicker"`).
     fn id(&self) -> &str;
 
     /// Optional list of supported method names for introspection.
@@ -30,6 +42,24 @@ pub trait FyreCapability: Send + Sync {
 
     /// Executes `method` with a UTF-8 JSON payload, returning a UTF-8 JSON result string.
     fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String>;
+
+    /// Enables or disables live terminal stdout escape emission (OSC-52, BEL, OSC-9/777/99).
+    fn set_stdout_emission(&self, _enabled: bool) {}
+
+    /// Consumes a pending visual flash pulse (for terminal haptics visual status-bar flash).
+    fn take_visual_flash(&self) -> bool {
+        false
+    }
+
+    /// Returns a cloned snapshot of an active interactive file picker modal, if open.
+    fn active_file_picker_modal(&self) -> Option<TuiFilePickerModal> {
+        None
+    }
+
+    /// Mutates an active interactive file picker modal in-place (for live keyboard input).
+    fn with_file_picker_modal_mut(&self, _f: &mut dyn FnMut(&mut TuiFilePickerModal)) -> bool {
+        false
+    }
 }
 
 /// Thread-safe registry of active [`FyreCapability`] providers.
@@ -75,19 +105,23 @@ impl FyreCapabilityRegistry {
 
     /// Unregisters a capability by ID, returning `true` if it was present.
     pub fn unregister(&self, capability_id: &str) -> bool {
+        let canonical = canonical_capability_id(capability_id);
         self.providers
             .write()
-            .map(|mut g| g.remove(capability_id).is_some())
+            .map(|mut g| g.remove(capability_id).or_else(|| g.remove(canonical)).is_some())
             .unwrap_or(false)
     }
 
-    /// Returns a cloned handle to the capability registered under `capability_id`.
+    /// Returns a cloned handle to the capability registered under `capability_id`
+    /// (resolving aliases like `"file_picker"` -> `"fyre.filePicker"`).
     #[must_use]
     pub fn get(&self, capability_id: &str) -> Option<Arc<dyn FyreCapability>> {
-        self.providers
-            .read()
-            .ok()
-            .and_then(|g| g.get(capability_id).cloned())
+        let canonical = canonical_capability_id(capability_id);
+        self.providers.read().ok().and_then(|g| {
+            g.get(capability_id)
+                .or_else(|| g.get(canonical))
+                .cloned()
+        })
     }
 
     /// Returns all registered capability IDs in deterministic sorted order.
@@ -97,6 +131,71 @@ impl FyreCapabilityRegistry {
             .read()
             .map(|g| g.keys().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Enables or disables live terminal stdout emission across all registered capabilities
+    /// (OSC-52 clipboard, BEL haptics, and OSC-9/777/99 notifications).
+    pub fn set_live_stdout_emission(&self, enabled: bool) {
+        if let Ok(guard) = self.providers.read() {
+            for cap in guard.values() {
+                cap.set_stdout_emission(enabled);
+            }
+        }
+    }
+
+    /// Consumes a pending visual flash pulse from any registered haptics capability.
+    #[must_use]
+    pub fn take_haptics_visual_flash(&self) -> bool {
+        let Ok(guard) = self.providers.read() else {
+            return false;
+        };
+        let mut flashed = false;
+        for cap in guard.values() {
+            if cap.take_visual_flash() {
+                flashed = true;
+            }
+        }
+        flashed
+    }
+
+    /// Returns the currently open [`TuiFilePickerModal`] from the registered file picker capability, if any.
+    #[must_use]
+    pub fn active_file_picker_modal(&self) -> Option<TuiFilePickerModal> {
+        let guard = self.providers.read().ok()?;
+        for cap in guard.values() {
+            if let Some(modal) = cap.active_file_picker_modal()
+                && modal.open
+            {
+                return Some(modal);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` when an interactive [`TuiFilePickerModal`] is currently open.
+    #[must_use]
+    pub fn has_open_file_picker(&self) -> bool {
+        self.active_file_picker_modal().is_some()
+    }
+
+    /// Mutates the currently open [`TuiFilePickerModal`] in-place (for keyboard/mouse routing).
+    pub fn with_file_picker_modal_mut<R>(&self, f: impl FnOnce(&mut TuiFilePickerModal) -> R) -> Option<R> {
+        let cap = {
+            let guard = self.providers.read().ok()?;
+            guard
+                .values()
+                .find(|c| c.active_file_picker_modal().is_some_and(|m| m.open))
+                .cloned()?
+        };
+        let mut out = None;
+        let mut f_opt = Some(f);
+        let mut cb = |modal: &mut TuiFilePickerModal| {
+            if let Some(func) = f_opt.take() {
+                out = Some(func(modal));
+            }
+        };
+        cap.with_file_picker_modal_mut(&mut cb);
+        out
     }
 
     /// Dispatches an invocation to the registered capability provider.
@@ -256,6 +355,10 @@ impl FyreCapability for Osc52ClipboardCapability {
             other => Err(format!("Unsupported clipboard method '{other}'")),
         }
     }
+
+    fn set_stdout_emission(&self, enabled: bool) {
+        self.emit_to_stdout.store(enabled, Ordering::Relaxed);
+    }
 }
 
 // ============================================================================
@@ -342,6 +445,14 @@ impl FyreCapability for BellHapticsCapability {
             }
             other => Err(format!("Unsupported haptics method '{other}'")),
         }
+    }
+
+    fn set_stdout_emission(&self, enabled: bool) {
+        self.emit_to_stdout.store(enabled, Ordering::Relaxed);
+    }
+
+    fn take_visual_flash(&self) -> bool {
+        self.take_visual_flash()
     }
 }
 
@@ -508,6 +619,10 @@ impl FyreCapability for OscNotificationCapability {
             other => Err(format!("Unsupported notifications method '{other}'")),
         }
     }
+
+    fn set_stdout_emission(&self, enabled: bool) {
+        self.emit_to_stdout.store(enabled, Ordering::Relaxed);
+    }
 }
 
 // ============================================================================
@@ -627,11 +742,15 @@ impl TuiFilePickerModal {
 
     /// Renders the file browser modal centered inside `viewport`.
     pub fn render(&self, viewport: Rect, buf: &mut Buffer, unicode: bool) {
-        if !self.open || viewport.width < 20 || viewport.height < 8 {
+        if !self.open || viewport.width < 12 || viewport.height < 5 {
             return;
         }
-        let w = viewport.width.saturating_sub(8).clamp(24, 72).min(viewport.width);
-        let h = viewport.height.saturating_sub(4).clamp(8, 20).min(viewport.height);
+        let max_w = viewport.width.saturating_sub(2).clamp(1, 72);
+        let min_w = 24u16.min(max_w);
+        let w = viewport.width.saturating_sub(8).clamp(min_w, max_w).min(viewport.width);
+        let max_h = viewport.height.saturating_sub(2).clamp(1, 20);
+        let min_h = 8u16.min(max_h);
+        let h = viewport.height.saturating_sub(4).clamp(min_h, max_h).min(viewport.height);
         let rect = Rect::new(
             viewport.x + viewport.width.saturating_sub(w) / 2,
             viewport.y + viewport.height.saturating_sub(h) / 2,
@@ -752,11 +871,25 @@ impl TuiFilePickerCapability {
 
 impl FyreCapability for TuiFilePickerCapability {
     fn id(&self) -> &str {
-        "file_picker"
+        FILE_PICKER_CAPABILITY_ID
     }
 
     fn supported_methods(&self) -> &[&str] {
         &["pick", "open", "list"]
+    }
+
+    fn active_file_picker_modal(&self) -> Option<TuiFilePickerModal> {
+        self.active_modal()
+    }
+
+    fn with_file_picker_modal_mut(&self, f: &mut dyn FnMut(&mut TuiFilePickerModal)) -> bool {
+        if let Ok(mut guard) = self.modal.lock()
+            && let Some(modal) = guard.as_mut()
+        {
+            f(modal);
+            return true;
+        }
+        false
     }
 
     fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String> {
