@@ -15,11 +15,48 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use fyre_bridge::{FyreDevToolsOptions, VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
-use fyre_ratatui::detect_terminal_profile;
+#[cfg(debug_assertions)]
+use fyre_bridge::FyreDevToolsOptions;
+use fyre_ratatui::{
+    VML_MEDIA_TYPE, VSS_MEDIA_TYPE, detect_terminal_profile, profile_cols, profile_rows,
+};
 use fyre_showcase_kit::{ShowcaseApp, ShowcaseController, ShowcaseRoute, TargetPreset};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+
+#[cfg(unix)]
+static SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    SHUTDOWN_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: `handle_termination_signal` only sets an `AtomicBool`, which is async-signal-safe.
+    unsafe {
+        let handler = handle_termination_signal as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGHUP, handler);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
+
+fn shutdown_requested() -> bool {
+    #[cfg(unix)]
+    {
+        SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
 
 const DEFAULT_DEVTOOLS_PORT: u16 = 9229;
 
@@ -154,8 +191,11 @@ fn print_help() {
     println!("  --cols <N>        Viewport width for --dump mode (default: 120)");
     println!("  --rows <N>        Viewport height for --dump mode (default: 36)");
     println!("  --ansi            Emit ANSI TrueColor escape codes in --dump mode");
-    println!("  --devtools        Start local HTTP/JSON-RPC/MCP DevTools server on 127.0.0.1:9229");
-    println!("  --devtools-port N Start DevTools server on a specific port (0 for ephemeral)");
+    #[cfg(debug_assertions)]
+    {
+        println!("  --devtools        Start local authenticated DevTools server on 127.0.0.1:9229 (debug only)");
+        println!("  --devtools-port N Start DevTools server on a specific port (0 for ephemeral, debug only)");
+    }
     println!("  --target <preset> Simulate target profile: desktop|narrow|ssh|mono|light");
     println!("  -h, --help        Print this help message");
     println!();
@@ -205,10 +245,12 @@ fn run_dump(opts: &CliOptions) {
     let mut profile = opts
         .target
         .map_or_else(|| TargetPreset::Desktop.to_profile(), TargetPreset::to_profile);
-    let cols = opts.cols.unwrap_or(profile.cols);
-    let rows = opts.rows.unwrap_or(profile.rows);
-    profile.cols = cols;
-    profile.rows = rows;
+    let cols = opts.cols.unwrap_or_else(|| profile_cols(&profile));
+    let rows = opts.rows.unwrap_or_else(|| profile_rows(&profile));
+    profile.cols = Some(cols);
+    profile.rows = Some(rows);
+    profile.width = u32::from(cols);
+    profile.height = u32::from(rows);
 
     let mut controller = ShowcaseController::with_route(profile, opts.route);
     if let Some(preset) = opts.target {
@@ -223,6 +265,16 @@ fn run_dump(opts: &CliOptions) {
 }
 
 fn run_interactive(opts: &CliOptions) -> io::Result<()> {
+    #[cfg(not(debug_assertions))]
+    if opts.devtools {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "DevTools server is compiled out of Release builds (client-spec §11).",
+        ));
+    }
+
+    install_signal_handlers();
+
     // Ensure terminal state is restored even if a panic occurs inside the loop.
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -241,13 +293,17 @@ fn run_interactive(opts: &CliOptions) -> io::Result<()> {
     let _guard = TerminalGuard;
     let mut terminal = TerminalGuard::enter()?;
     let size = terminal.size()?;
-    profile.cols = size.width;
-    profile.rows = size.height;
+    profile.cols = Some(size.width);
+    profile.rows = Some(size.height);
+    profile.width = u32::from(size.width);
+    profile.height = u32::from(size.height);
 
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut controller = ShowcaseController::with_route(profile, opts.route);
     // Enable live terminal escape emission for OSC-52 clipboard, BEL haptics, and OSC-9/777/99 notifications.
     controller.engine.capabilities().set_live_stdout_emission(true);
 
+    #[cfg(debug_assertions)]
     if opts.devtools {
         let dt_opts = FyreDevToolsOptions {
             enabled: true,
@@ -270,6 +326,9 @@ fn run_interactive(opts: &CliOptions) -> io::Result<()> {
     let mut last_tick = Instant::now();
 
     loop {
+        if shutdown_requested() {
+            break;
+        }
         terminal.draw(|frame| app.draw(frame))?;
 
         // Clear cached OSC-52 sequence (already emitted live to stdout by Osc52ClipboardCapability).
@@ -302,6 +361,7 @@ fn run_interactive(opts: &CliOptions) -> io::Result<()> {
         }
     }
 
+    #[cfg(debug_assertions)]
     app.controller.engine.stop_devtools();
     Ok(())
 }

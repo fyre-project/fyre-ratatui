@@ -2,14 +2,16 @@
 //! dialect_capabilities, native Ratatui 0.30.2 renderer, overlays, hit-testing, and TestBackend).
 
 use fyre_bridge::{
-    FyreClientProfile, FyreColorDepth, FyreColorScheme, FyreControlState, FyreDialogKind,
-    FyreDialogResponse, FyreInputEvent, FyreNodeId, FyreSubtreeNode, LocalVmlMockHost,
-    RenderCommit, RenderOp, VSS_MEDIA_TYPE,
+    CommitOutcome, FyreClientProfile, FyreColorDepth, FyreColorScheme, FyreControlState,
+    FyreCssEnv, FyreDialogKind, FyreDialogResponse, FyreFontDisplay, FyreFontFacePayload,
+    FyreFontStyle, FyreHost, FyreHostEvent, FyreInputEvent, FyreNodeId, FyreSubtreeNode,
+    LocalVmlMockHost, RESERVED_ENVELOPE_TAGS, RenderCommit, RenderOp, validate_dialect_tag_name,
 };
 use fyre_ratatui::{
-    FyreEngine, FyreStore, RatatuiBorderSpec, RatatuiPadding, RatatuiResolvedStyle, RatatuiSize,
-    adapt_color, dialect_capabilities, parse_and_apply_modifiers, parse_color, render_to_ansi,
-    render_to_buffer, render_to_string, split_modifier_statements,
+    FYRE_DIALECT, FyreCapability, FyreEngine, FyreStore, RatatuiBorderSpec, RatatuiPadding,
+    RatatuiResolvedStyle, RatatuiSize, VSS_MEDIA_TYPE, adapt_color, builtin_element_specs,
+    dialect_capabilities, parse_and_apply_modifiers, parse_color, render_to_ansi,
+    render_to_buffer, render_to_string, sanitize_terminal_text, split_modifier_statements,
 };
 use ratatui::layout::Alignment;
 use ratatui::style::{Color, Modifier};
@@ -31,7 +33,8 @@ fn store_applies_all_render_ops_and_tracks_o1_state() {
 
     let commit1 = RenderCommit {
         tab_id: fyre_bridge::FyreTabId(1),
-        revision: 1,
+        sequence: 1,
+        timestamp_ns: 0,
         ops: vec![
             RenderOp::ReplaceRoot { root },
             RenderOp::SetInternedStyles {
@@ -59,13 +62,13 @@ fn store_applies_all_render_ops_and_tracks_o1_state() {
 
     let commit2 = RenderCommit {
         tab_id: fyre_bridge::FyreTabId(1),
-        revision: 2,
+        sequence: 2,
+        timestamp_ns: 0,
         ops: vec![
-            RenderOp::CreateNode { node: new_child },
-            RenderOp::InsertChild {
+            RenderOp::InsertSubtree {
                 parent_id: FyreNodeId(1),
-                child_id: FyreNodeId(10),
-                index: 1,
+                previous_sibling_id: Some(FyreNodeId(2)),
+                node: new_child,
             },
             RenderOp::SetAttribute {
                 node_id: FyreNodeId(10),
@@ -96,7 +99,8 @@ fn store_applies_all_render_ops_and_tracks_o1_state() {
     // RemoveAttribute + RemoveNode (recursive subtree removal)
     let commit3 = RenderCommit {
         tab_id: fyre_bridge::FyreTabId(1),
-        revision: 3,
+        sequence: 3,
+        timestamp_ns: 0,
         ops: vec![
             RenderOp::RemoveAttribute {
                 node_id: FyreNodeId(10),
@@ -381,10 +385,8 @@ fn engine_renders_modal_dialog_lifecycle_overlay_and_isolates_faults() {
     assert!(caps.supported_modifiers.contains("focus_border"));
 
     // Syncing Light profile propagates to session
-    let light = FyreClientProfile {
-        color_scheme: FyreColorScheme::Light,
-        ..FyreClientProfile::default()
-    };
+    let mut light = FyreClientProfile::terminal(FYRE_DIALECT, 100, 36);
+    light.color_scheme = FyreColorScheme::Light;
     engine.sync_client_profile(light);
     assert_eq!(
         engine.session(tab).unwrap().client_profile.color_scheme,
@@ -392,16 +394,17 @@ fn engine_renders_modal_dialog_lifecycle_overlay_and_isolates_faults() {
     );
 
     // EditControl updates live control state
-    let _ = FyreControlState::Bool(true);
+    let _ = FyreControlState::Checked(true);
 }
 
 // ============================================================================
-// 4. Phase 4 Parity: Capabilities, Custom Widgets, LRU/32KB, Binding, Hover,
-//    IME, Presentations, Frozen Back-Stack, Media, Geometry, ARIA, DevTools
+// 4. Phase 4 Parity: 7 Canonical Capabilities, Custom Widgets, LRU/32KB,
+//    Unidirectional Control Flow, Hover, IME, Presentations, Frozen Back-Stack,
+//    Media, Geometry, ARIA, Debug-Only Hardened DevTools
 // ============================================================================
 
 #[test]
-fn capabilities_all_four_tui_builtins_and_host_hook_roundtrip() {
+fn capabilities_all_seven_canonical_builtins_and_schema_enforcement() {
     use fyre_ratatui::{
         BellHapticsCapability, Osc52ClipboardCapability, OscNotificationCapability,
         OscNotificationProtocol, TuiFilePickerCapability, TuiFilePickerModal,
@@ -413,54 +416,97 @@ fn capabilities_all_four_tui_builtins_and_host_hook_roundtrip() {
 
     let mut engine = FyreEngine::with_local_host(LocalVmlMockHost::default());
 
-    // Boot-time DialectManifest is automatically registered with crane-mock v0.2.0!
+    // Boot-time DialectManifest advertises ONLY canonical `fyre.*` capability IDs!
     let manifest = engine
         .host()
         .query_dialect_manifest()
         .expect("DialectManifest registered at engine boot");
     assert_eq!(manifest.dialect, "ratatui");
-    assert!(manifest.capability_ids.contains(&"clipboard".to_owned()));
-    assert!(manifest.capability_ids.contains(&"haptics".to_owned()));
-    assert!(manifest.capability_ids.contains(&"notifications".to_owned()));
-    assert!(manifest.capability_ids.contains(&"fyre.filePicker".to_owned()));
+    for canonical in [
+        "fyre.clipboard",
+        "fyre.filePicker",
+        "fyre.share",
+        "fyre.haptics",
+        "fyre.geolocation",
+        "fyre.motion",
+        "fyre.notifications",
+    ] {
+        assert!(
+            manifest.capability_ids.contains(&canonical.to_owned()),
+            "missing canonical capability {canonical} in {manifest:?}"
+        );
+    }
+    for forbidden in [
+        "clipboard",
+        "file_picker",
+        "haptics",
+        "notifications",
+        "share",
+        "geolocation",
+        "motion",
+    ] {
+        assert!(
+            !manifest.capability_ids.contains(&forbidden.to_owned()),
+            "forbidden short alias {forbidden} leaked into manifest"
+        );
+        assert!(
+            engine.invoke_capability(forbidden, "read", "{}").is_err(),
+            "forbidden short alias {forbidden} must be rejected"
+        );
+    }
     assert!(manifest.elements.iter().any(|e| e.tag_name == "Link"));
 
-    // 1. OSC-52 Clipboard capability (write + read)
+    // 1. fyre.clipboard (OSC-52 write + read)
     let clip = Arc::new(Osc52ClipboardCapability::new());
     engine.register_capability(clip.clone());
     let write_res = engine
-        .invoke_capability("clipboard", "write", r#"{"text":"fyre-tui"}"#)
+        .invoke_capability("fyre.clipboard", "write", r#"{"text":"fyre-tui"}"#)
         .expect("clipboard write");
-    assert!(write_res.contains("\\u001b]52;c;") || write_res.contains("52;c;"));
+    assert!(write_res.contains("52;c;"));
     assert_eq!(clip.read_text(), "fyre-tui");
     let read_res = engine
-        .invoke_capability("clipboard", "read", "{}")
+        .invoke_capability("fyre.clipboard", "read", "{}")
         .expect("clipboard read");
     assert!(read_res.contains("fyre-tui"));
 
-    // 2. Bell Haptics capability (BEL + visual flash flag)
+    // 2. fyre.haptics (trigger + strict style allowlist)
     let haptics = Arc::new(BellHapticsCapability::new());
     engine.register_capability(haptics.clone());
     let h_res = engine
-        .invoke_capability("haptics", "impact", r#"{"style":"heavy","visual_flash":true}"#)
-        .expect("haptics impact");
+        .invoke_capability("fyre.haptics", "trigger", r#"{"style":"heavy"}"#)
+        .expect("haptics trigger");
     assert!(h_res.contains("\"ok\":true"));
     assert!(haptics.trigger_count() >= 1);
     assert!(haptics.take_visual_flash());
+    assert!(
+        engine
+            .invoke_capability("fyre.haptics", "trigger", r#"{"style":"explode"}"#)
+            .is_err(),
+        "unknown haptics style must be rejected"
+    );
 
-    // 3. OSC-9/777/99 Notifications capability
+    // 3. fyre.notifications (requestPermission + post with C0/C1 sanitization)
     let notif = Arc::new(OscNotificationCapability::with_protocol(
         OscNotificationProtocol::Osc777,
         false,
     ));
     engine.register_capability(notif.clone());
+    let perm_res = engine
+        .invoke_capability("fyre.notifications", "requestPermission", "{}")
+        .expect("requestPermission");
+    assert!(perm_res.contains("\"status\":\"granted\""));
     let n_res = engine
-        .invoke_capability("notifications", "notify", r#"{"title":"Build","body":"Passed"}"#)
-        .expect("notify");
+        .invoke_capability("fyre.notifications", "post", r#"{"title":"Build","body":"Passed"}"#)
+        .expect("notifications post");
     assert!(n_res.contains("777;notify;Build;Passed"));
     assert_eq!(notif.history().len(), 1);
+    assert!(
+        engine
+            .invoke_capability("fyre.notifications", "post", r#"{"body":"Missing title"}"#)
+            .is_err()
+    );
 
-    // 4. TUI File Picker capability (canonical "fyre.filePicker" + legacy "file_picker" alias + modal render)
+    // 4. fyre.filePicker (pick ONLY; directory enumeration "list" is strictly forbidden!)
     let picker = Arc::new(TuiFilePickerCapability::with_mock_picker(|_dir, _ext| {
         Some(PathBuf::from("/tmp/demo.vml"))
     }));
@@ -469,10 +515,41 @@ fn capabilities_all_four_tui_builtins_and_host_hook_roundtrip() {
         .invoke_capability("fyre.filePicker", "pick", "{}")
         .expect("canonical fyre.filePicker");
     assert!(pick_res.contains("/tmp/demo.vml"));
-    let alias_res = engine
-        .invoke_capability("file_picker", "pick", "{}")
-        .expect("legacy file_picker alias");
-    assert!(alias_res.contains("/tmp/demo.vml"));
+    assert!(pick_res.contains("\"cancelled\":false"));
+    for forbidden_method in ["list", "listDirectory", "readdir", "scan"] {
+        assert!(
+            engine
+                .invoke_capability("fyre.filePicker", forbidden_method, r#"{"dir":"/etc"}"#)
+                .is_err(),
+            "fyre.filePicker must reject unconfined method {forbidden_method}"
+        );
+    }
+
+    // 5. fyre.share (allows https://, rejects file:// and javascript:)
+    let share_ok = engine
+        .invoke_capability(
+            "fyre.share",
+            "share",
+            r#"{"title":"Fyre","url":"https://fyre.dev/docs"}"#,
+        )
+        .expect("fyre.share https URL");
+    assert!(share_ok.contains("\"shared\":true"));
+    assert!(
+        engine
+            .invoke_capability("fyre.share", "share", r#"{"url":"file:///etc/passwd"}"#)
+            .is_err(),
+        "fyre.share must reject file:// URLs"
+    );
+
+    // 6 & 7. fyre.geolocation and fyre.motion report honest `unavailable` (zero fake coords)
+    let geo_err = engine
+        .invoke_capability("fyre.geolocation", "getCurrentPosition", "{}")
+        .unwrap_err();
+    assert!(geo_err.contains("unavailable"));
+    let motion_err = engine
+        .invoke_capability("fyre.motion", "requestCurrentMotion", "{}")
+        .unwrap_err();
+    assert!(motion_err.contains("unavailable"), "got: {motion_err}");
 
     // Interactive TuiFilePickerModal renders cleanly
     let modal = TuiFilePickerModal::open_dir(std::env::temp_dir(), None);
@@ -483,9 +560,9 @@ fn capabilities_all_four_tui_builtins_and_host_hook_roundtrip() {
     assert!(rendered.contains("File Picker:"));
 
     // Unregister updates manifest
-    assert!(engine.unregister_capability("haptics"));
+    assert!(engine.unregister_capability("fyre.haptics"));
     let updated = engine.host().query_dialect_manifest().unwrap();
-    assert!(!updated.capability_ids.contains(&"haptics".to_owned()));
+    assert!(!updated.capability_ids.contains(&"fyre.haptics".to_owned()));
 }
 
 #[test]
@@ -576,6 +653,7 @@ fn modifier_registry_custom_context_lru_cache_and_32kb_128_caps() {
         inline_style: None,
         resolved_styles: styles,
         control_state: None,
+        acknowledged_edit_revision: 0,
         interaction_states: fyre_bridge::FyreInteractionStates::NONE,
     };
 
@@ -665,7 +743,8 @@ fn store_sequence_gap_triggers_resync_and_memory_pressure_shrinks() {
     // and engine.poll_events() automatically triggers host.request_resync!
     let gap_commit = RenderCommit {
         tab_id: tab,
-        revision: 99,
+        sequence: 99,
+        timestamp_ns: 0,
         ops: vec![],
         style_table: vec![],
         diagnostics: vec![],
@@ -693,32 +772,28 @@ fn store_sequence_gap_triggers_resync_and_memory_pressure_shrinks() {
 }
 
 #[test]
-fn binding_optimistic_mutation_hover_tracking_and_bracketed_paste_ime() {
+fn unidirectional_edit_control_never_mutates_dom_attrs_plus_hover_and_ime() {
     let mut host = LocalVmlMockHost::default();
     host.register_static_route(
-        "/bind",
+        "/uni",
         r#"<VStack>
-          <TextInput id="name" bind-value="username" value="initial" />
+          <TextInput id="name" value="initial" />
           <Button id="btn">Hover Me</Button>
         </VStack>"#,
     );
     let mut engine = FyreEngine::with_local_host(host);
-    let tab = engine.create_tab(Some("/bind"));
+    let tab = engine.create_tab(Some("/uni"));
     let inp_id = engine.session(tab).unwrap().store.find_by_attr_id("name").unwrap().id;
     let btn_id = engine.session(tab).unwrap().store.find_by_attr_id("btn").unwrap().id;
 
-    // $binding optimistic local update
-    engine.dispatch_binding_mutation(
-        tab,
-        inp_id,
-        "$value",
-        Some("optimistic".to_owned()),
-        "input",
-        None,
-    );
+    // Unidirectional EditControl routes upward with monotonic edit_revision and NEVER mutates DOM attributes locally!
+    let rev1 = engine.dispatch_edit_control(tab, inp_id, FyreControlState::text("typed-1"));
+    let rev2 = engine.dispatch_edit_control(tab, inp_id, FyreControlState::text("typed-2"));
+    assert!(rev2 > rev1, "edit_revision must strictly increase ({rev1} -> {rev2})");
     assert_eq!(
         engine.session(tab).unwrap().store.node(inp_id).unwrap().attr("value"),
-        Some("optimistic")
+        Some("initial"),
+        "client MUST NOT write back to DOM attributes locally"
     );
 
     // Live hover tracking
@@ -774,7 +849,7 @@ fn navigation_sheet_vs_fullscreen_cover_frozen_lru_16_and_same_document_replace(
             .diagnostic_log
             .entries()
             .iter()
-            .any(|d| d.code == fyre_bridge::diag_codes::EVT_DISPATCH)
+            .any(|d| d.code == fyre_bridge::diag_codes::EVT_SUPPRESSED)
     );
     engine.session_mut(tab).unwrap().clear_active_frozen_snapshot();
 
@@ -887,14 +962,14 @@ fn deep_link_router_restorable_64kb_state_and_reachability_auto_reload() {
 #[test]
 fn media_async_image_half_block_ascii_data_uri_icons_and_smoothing() {
     let mut host = LocalVmlMockHost::default();
-    // 2x2 P3 PPM data URI (valid plain RGB bitmap)
-    let ppm_data = "data:image/x-portable-pixmap,P3%202%202%20255%20255%200%200%200%20255%200%200%200%20255%20255%20255%20255";
+    // 1x1 red PNG data URI (valid standard raster data URI allowed by UrlContext::Image)
+    let png_data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
     host.register_static_route(
         "/media",
         format!(
             r#"<VStack>
               <AsyncImage id="img-sample" src="fyre://sample/ember" alt="Ember" style="height(4)" />
-              <AsyncImage id="img-ppm" src="{ppm_data}" alt="PPM" style="height(2)" />
+              <AsyncImage id="img-png" src="{png_data}" alt="PNG" style="height(2)" />
               <AsyncImage id="img-bad" src="https://offline.invalid/404.png" alt="Missing Art" style="height(2)" />
               <Image systemName="sparkles" label="Sparkle" />
               <ProgressBar id="pb" ratio="0.80" label="Build" />
@@ -913,12 +988,11 @@ fn media_async_image_half_block_ascii_data_uri_icons_and_smoothing() {
     assert!(text.contains("✦ Sparkle"));
 
     // Monochrome + ASCII degrades cleanly to ASCII ramp & ASCII icon fallback
-    engine.sync_client_profile(FyreClientProfile {
-        color_depth: FyreColorDepth::Mono,
-        unicode: false,
-        reduced_motion: true,
-        ..FyreClientProfile::default()
-    });
+    let mut mono_profile = FyreClientProfile::terminal(FYRE_DIALECT, 60, 16);
+    mono_profile.color_depth = Some(FyreColorDepth::Mono);
+    mono_profile.unicode = Some(false);
+    mono_profile.reduced_motion = true;
+    engine.sync_client_profile(mono_profile);
     let mono = render_to_string(engine.session(tab).unwrap(), 60, 16);
     assert!(!mono.contains('▀'));
     assert!(mono.contains("* Sparkle"));
@@ -984,8 +1058,9 @@ fn geometry_snapshot_auto_sync_wai_aria_and_node_highlight_overlay() {
     assert_eq!(geo.viewport().height, 18.0);
 }
 
+#[cfg(debug_assertions)]
 #[test]
-fn devtools_local_http_json_rpc_and_mcp_server_end_to_end() {
+fn devtools_local_http_json_rpc_mcp_and_security_guards_end_to_end() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
@@ -996,6 +1071,21 @@ fn devtools_local_http_json_rpc_and_mcp_server_end_to_end() {
     let go_id = engine.session(tab).unwrap().store.find_by_attr_id("go").unwrap().id;
     let _ = render_to_buffer(engine.session(tab).unwrap(), 80, 12);
 
+    // Non-loopback bind MUST be rejected with FYRE-DEVTOOLS-001!
+    let bad_opts = fyre_bridge::FyreDevToolsOptions {
+        enabled: true,
+        host: "0.0.0.0".to_owned(),
+        port: 0,
+        enable_mcp: true,
+        mcp_port: 0,
+    };
+    let bind_err = engine.start_devtools(&bad_opts).unwrap_err();
+    assert_eq!(
+        bind_err.code,
+        "FYRE-DEVTOOLS-001",
+        "unexpected error: {bind_err:?}"
+    );
+
     let opts = fyre_bridge::FyreDevToolsOptions {
         enabled: true,
         host: "127.0.0.1".to_owned(),
@@ -1005,6 +1095,12 @@ fn devtools_local_http_json_rpc_and_mcp_server_end_to_end() {
     };
     let info = engine.start_devtools(&opts).expect("DevTools server starts");
     assert!(info.active);
+    let token = engine
+        .devtools_server()
+        .expect("devtools server active")
+        .bearer_token()
+        .to_owned();
+    assert!(token.len() >= 64, "token must be >= 256 bits hex");
     let addr = format!("127.0.0.1:{}", info.port);
     engine.sync_devtools_snapshot();
 
@@ -1016,31 +1112,58 @@ fn devtools_local_http_json_rpc_and_mcp_server_end_to_end() {
         resp
     };
 
-    // GET /json & GET /manifest
-    let json_resp = http_req("GET /json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    // Unauthenticated request with matching Host -> 401 Unauthorized
+    let no_auth = http_req(&format!(
+        "GET /json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(no_auth.starts_with("HTTP/1.1 401"), "expected 401, got: {no_auth}");
+
+    // Wrong Bearer token -> 401 Unauthorized
+    let bad_auth = http_req(&format!(
+        "GET /json HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer deadbeef\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(bad_auth.starts_with("HTTP/1.1 401"), "expected 401, got: {bad_auth}");
+
+    // Cross-origin Origin header -> 403 Forbidden (even with valid Bearer token!)
+    let bad_origin = http_req(&format!(
+        "GET /json HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(bad_origin.starts_with("HTTP/1.1 403"), "expected 403, got: {bad_origin}");
+
+    // DNS-rebinding non-loopback Host header -> 403 Forbidden (even with valid Bearer token!)
+    let bad_host = http_req(&format!(
+        "GET /json HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(bad_host.starts_with("HTTP/1.1 403"), "expected 403, got: {bad_host}");
+
+    // GET /json & GET /manifest with valid Bearer token -> 200 OK
+    let json_resp = http_req(&format!(
+        "GET /json HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    ));
     assert!(json_resp.contains("200 OK") && json_resp.contains("\"dialect\":\"ratatui\""));
 
-    let manifest_resp =
-        http_req("GET /manifest HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let manifest_resp = http_req(&format!(
+        "GET /manifest HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    ));
     assert!(manifest_resp.contains("\"ratatui\""));
 
     // POST /rpc DOM.getDocument
     let rpc_body = r#"{"jsonrpc":"2.0","id":1,"method":"DOM.getDocument","params":{}}"#;
     let rpc_req = format!(
-        "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         rpc_body.len(),
         rpc_body
     );
     let dom_resp = http_req(&rpc_req);
     assert!(dom_resp.contains("Inspect Me"));
 
-    // POST /rpc Fyre.highlightNode + Fyre.getGeometry + MCP tools/list
+    // POST /rpc Fyre.highlightNode + MCP tools/list
     let hi_body = format!(
         r#"{{"jsonrpc":"2.0","id":2,"method":"Fyre.highlightNode","params":{{"nodeId":{}}}}}"#,
         go_id.0
     );
     let hi_req = format!(
-        "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         hi_body.len(),
         hi_body
     );
@@ -1049,7 +1172,7 @@ fn devtools_local_http_json_rpc_and_mcp_server_end_to_end() {
 
     let mcp_body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#;
     let mcp_req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         mcp_body.len(),
         mcp_body
     );
@@ -1365,6 +1488,7 @@ fn async_image_non_blocking_http_worker_and_real_png_decoding() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn devtools_fragmented_tcp_framing_and_highlight_node_null_clears() {
     use std::io::{Read, Write};
@@ -1387,6 +1511,11 @@ fn devtools_fragmented_tcp_framing_and_highlight_node_null_clears() {
         mcp_port: 0,
     };
     let info = engine.start_devtools(&opts).expect("start devtools");
+    let token = engine
+        .devtools_server()
+        .expect("devtools server active")
+        .bearer_token()
+        .to_owned();
     let addr = format!("127.0.0.1:{}", info.port);
     engine.sync_devtools_snapshot();
 
@@ -1394,7 +1523,7 @@ fn devtools_fragmented_tcp_framing_and_highlight_node_null_clears() {
     let send_fragmented_rpc = |body: &str| -> String {
         let mut s = TcpStream::connect(&addr).expect("connect devtools");
         let hdr = format!(
-            "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         s.write_all(hdr.as_bytes()).unwrap();
@@ -1496,4 +1625,483 @@ fn canvas_safe_attributes_bordered_button_hit_rect_textarea_select_and_tier2_cac
     assert_eq!(btn_rect.height, 3);
     // Center of bordered button is clickable!
     assert_eq!(ctx.hit_test(btn_rect.x + 15, btn_rect.y + 1), Some(btn_id));
+}
+
+// ============================================================================
+// 6. Adversarial Hardening Regression Suite (v1.2.0 + Security + Perf + Manifest)
+// ============================================================================
+
+#[test]
+fn parse_color_and_modifier_multibyte_utf8_never_panics() {
+    assert_eq!(parse_color("#☃"), None);
+    assert_eq!(parse_color("#🔥a"), None);
+    assert_eq!(parse_color("#日本語"), None);
+    assert_eq!(parse_color("#🦀🦀"), None);
+
+    let mut style = RatatuiResolvedStyle::default();
+    let mut diags = Vec::new();
+    let stmts = vec![
+        "fg(#☃)".to_owned(),
+        "bg(#🔥a)".to_owned(),
+        "border_fg(#🦀)".to_owned(),
+        "fg(#38bdf8)".to_owned(),
+    ];
+    parse_and_apply_modifiers(&stmts, &mut style, Some(FyreNodeId(1)), &mut diags);
+    assert_eq!(diags.len(), 3);
+    assert_eq!(style.fg, Some(Color::Rgb(56, 189, 248)));
+}
+
+#[test]
+fn ten_thousand_row_list_lazy_vstack_and_table_render_past_512_rows_in_o_visible_rows() {
+    use std::time::Instant;
+
+    let build_large_list_store = |container_tag: &str, item_tag: &str, count: usize| -> FyreStore {
+        let mut children = Vec::with_capacity(count);
+        for i in 0..count {
+            let elem_id = FyreNodeId((i as u64) * 2 + 2);
+            let txt_id = FyreNodeId((i as u64) * 2 + 3);
+            children.push(
+                FyreSubtreeNode::element(elem_id, item_tag)
+                    .with_children(vec![FyreSubtreeNode::text(txt_id, format!("Row #{i:05}"))]),
+            );
+        }
+        let root = FyreSubtreeNode::element(FyreNodeId(1), container_tag).with_children(children);
+        let mut store = FyreStore::new();
+        let commit = RenderCommit {
+            tab_id: fyre_bridge::FyreTabId(1),
+            sequence: 1,
+            timestamp_ns: 0,
+            ops: vec![RenderOp::ReplaceRoot { root }],
+            style_table: vec![],
+            diagnostics: vec![],
+        };
+        assert!(matches!(store.apply_commit(&commit), CommitOutcome::Applied(_)));
+        store
+    };
+
+    // 1. 10,000-row <List> scrolled to row 9,980 (far past the old 512-row ceiling!)
+    let list_store = build_large_list_store("List", "ListItem", 10_000);
+    let mut session = fyre_ratatui::FyreTabSession::new(
+        fyre_bridge::FyreTabId(1),
+        FyreClientProfile::terminal(FYRE_DIALECT, 80, 20),
+    );
+    session.store = list_store;
+    session.scroll_offset = 9_982;
+    let t0 = Instant::now();
+    let (buf, ctx) = render_to_buffer(&session, 80, 20);
+    let elapsed = t0.elapsed();
+    let out = fyre_ratatui::buffer_to_string(&buf);
+    assert!(
+        ctx.content_height >= 10_000,
+        "expected >= 10,000 content rows, got {}",
+        ctx.content_height
+    );
+    assert!(out.contains("Row #09985"), "missing visible tail row:\n{out}");
+    assert!(out.contains("Row #09999"), "missing last row 9999:\n{out}");
+    let budget_ms: u128 = if cfg!(debug_assertions) { 1_000 } else { 250 };
+    assert!(
+        elapsed.as_millis() < budget_ms,
+        "10,000-row List render took too long: {elapsed:?} (budget {budget_ms}ms)"
+    );
+
+    // 2. 10,000-row <LazyVStack itemHeight="1"> scrolled to row 9,980 (true O(visible_rows) jump)
+    let mut lazy_children = Vec::with_capacity(10_000);
+    for i in 0..10_000u64 {
+        lazy_children.push(
+            FyreSubtreeNode::element(FyreNodeId(i * 2 + 2), "Text")
+                .with_children(vec![FyreSubtreeNode::text(
+                    FyreNodeId(i * 2 + 3),
+                    format!("Row #{i:05}"),
+                )]),
+        );
+    }
+    let mut lazy_store = FyreStore::new();
+    assert!(matches!(
+        lazy_store.apply_commit(&RenderCommit {
+            tab_id: fyre_bridge::FyreTabId(1),
+            sequence: 1,
+            timestamp_ns: 0,
+            ops: vec![RenderOp::ReplaceRoot {
+                root: FyreSubtreeNode::element(FyreNodeId(1), "LazyVStack")
+                    .with_attr("itemHeight", "1")
+                    .with_children(lazy_children),
+            }],
+            style_table: vec![],
+            diagnostics: vec![],
+        }),
+        CommitOutcome::Applied(_)
+    ));
+    session.store = lazy_store;
+    session.scroll_offset = 9_980;
+    let t1 = Instant::now();
+    let (buf_lazy, ctx_lazy) = render_to_buffer(&session, 80, 20);
+    let elapsed_lazy = t1.elapsed();
+    let out_lazy = fyre_ratatui::buffer_to_string(&buf_lazy);
+    assert!(ctx_lazy.content_height >= 10_000);
+    assert!(out_lazy.contains("Row #09985"), "LazyVStack tail missing:\n{out_lazy}");
+    assert!(out_lazy.contains("Row #09999"), "LazyVStack last row missing:\n{out_lazy}");
+    assert!(
+        elapsed_lazy.as_millis() < budget_ms,
+        "10,000-row LazyVStack render took too long: {elapsed_lazy:?} (budget {budget_ms}ms)"
+    );
+
+    // 3. 10,000-row <Table> scrolled to row 9,980
+    let mut table_rows = Vec::with_capacity(10_001);
+    table_rows.push(
+        FyreSubtreeNode::element(FyreNodeId(2), "Row")
+            .with_attr("header", "true")
+            .with_children(vec![
+                FyreSubtreeNode::element(FyreNodeId(3), "Cell")
+                    .with_children(vec![FyreSubtreeNode::text(FyreNodeId(4), "Key")]),
+            ]),
+    );
+    for i in 0..10_000u64 {
+        let base = 10 + i * 3;
+        table_rows.push(FyreSubtreeNode::element(FyreNodeId(base), "Row").with_children(vec![
+            FyreSubtreeNode::element(FyreNodeId(base + 1), "Cell").with_children(vec![
+                FyreSubtreeNode::text(FyreNodeId(base + 2), format!("TblRow-{i:05}")),
+            ]),
+        ]));
+    }
+    let mut tbl_store = FyreStore::new();
+    let tbl_commit = RenderCommit {
+        tab_id: fyre_bridge::FyreTabId(1),
+        sequence: 1,
+        timestamp_ns: 0,
+        ops: vec![RenderOp::ReplaceRoot {
+            root: FyreSubtreeNode::element(FyreNodeId(1), "Table").with_children(table_rows),
+        }],
+        style_table: vec![],
+        diagnostics: vec![],
+    };
+    assert!(matches!(tbl_store.apply_commit(&tbl_commit), CommitOutcome::Applied(_)));
+    session.store = tbl_store;
+    session.scroll_offset = 9_980;
+    let t2 = Instant::now();
+    let (buf_tbl, ctx_tbl) = render_to_buffer(&session, 80, 20);
+    let elapsed_tbl = t2.elapsed();
+    let out_tbl = fyre_ratatui::buffer_to_string(&buf_tbl);
+    assert!(ctx_tbl.content_height >= 10_000);
+    assert!(out_tbl.contains("TblRow-09990"), "Table tail missing:\n{out_tbl}");
+    assert!(
+        elapsed_tbl.as_millis() < budget_ms,
+        "10,000-row Table render took too long: {elapsed_tbl:?} (budget {budget_ms}ms)"
+    );
+}
+
+#[test]
+fn history_isize_min_and_scroll_i32_min_never_overflow() {
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route("/a", "<Text>A</Text>");
+    host.register_static_route("/b", "<Text>B</Text>");
+    let mut engine = FyreEngine::with_local_host(host);
+    let tab = engine.create_tab(Some("/a"));
+    engine.navigate(tab, "/b");
+
+    // Must clamp safely without integer overflow panic!
+    let _ = engine.go_history(tab, isize::MIN);
+    let _ = engine.go_history(tab, isize::MAX);
+    let _ = engine.go_history(tab, i32::MIN as isize);
+
+    let sess = engine.session_mut(tab).unwrap();
+    sess.scroll_offset = 10;
+    sess.scroll_by(i32::MIN, 500);
+    assert_eq!(sess.scroll_offset, 0);
+    sess.scroll_by(i32::MAX, 500);
+    assert_eq!(sess.scroll_offset, 500);
+}
+
+#[test]
+fn store_cycle_rejection_atomic_rollback_and_sequence_wraparound() {
+    let mut store = FyreStore::new();
+    let root = FyreSubtreeNode::element(FyreNodeId(1), "VStack").with_children(vec![
+        FyreSubtreeNode::element(FyreNodeId(2), "Block").with_children(vec![
+            FyreSubtreeNode::element(FyreNodeId(3), "Text")
+                .with_children(vec![FyreSubtreeNode::text(FyreNodeId(4), "Safe")]),
+        ]),
+    ]);
+    assert!(matches!(
+        store.apply_commit(&RenderCommit {
+            tab_id: fyre_bridge::FyreTabId(1),
+            sequence: 1,
+            timestamp_ns: 0,
+            ops: vec![RenderOp::ReplaceRoot { root }],
+            style_table: vec![],
+            diagnostics: vec![],
+        }),
+        CommitOutcome::Applied(_)
+    ));
+
+    // Attempt live-ID / ancestor collision (insert node 1 under descendant 3) AFTER a valid
+    // SetText in the SAME batch! Must reject the ENTIRE batch and roll back SetText atomically!
+    let cycle_commit = RenderCommit {
+        tab_id: fyre_bridge::FyreTabId(1),
+        sequence: 2,
+        timestamp_ns: 0,
+        ops: vec![
+            RenderOp::SetText {
+                node_id: FyreNodeId(4),
+                text: "CORRUPTED".to_owned(),
+            },
+            RenderOp::InsertSubtree {
+                parent_id: FyreNodeId(3),
+                previous_sibling_id: None,
+                node: FyreSubtreeNode::element(FyreNodeId(1), "Block"),
+            },
+        ],
+        style_table: vec![],
+        diagnostics: vec![],
+    };
+    assert!(!matches!(
+        store.apply_commit(&cycle_commit),
+        CommitOutcome::Applied(_)
+    ));
+    assert_eq!(store.revision(), 1);
+    assert_eq!(store.text_content(FyreNodeId(3)), "Safe");
+
+    // Sequence 0 rejected
+    assert!(!matches!(
+        store.apply_commit(&RenderCommit {
+            tab_id: fyre_bridge::FyreTabId(1),
+            sequence: 0,
+            timestamp_ns: 0,
+            ops: vec![],
+            style_table: vec![],
+            diagnostics: vec![],
+        }),
+        CommitOutcome::Applied(_)
+    ));
+
+    // u64::MAX -> 1 wraparound succeeds seamlessly
+    let mut wrap_store = FyreStore::new();
+    assert!(matches!(
+        wrap_store.apply_commit(&RenderCommit {
+            tab_id: fyre_bridge::FyreTabId(1),
+            sequence: u64::MAX,
+            timestamp_ns: 0,
+            ops: vec![RenderOp::ReplaceRoot {
+                root: FyreSubtreeNode::element(FyreNodeId(1), "Text"),
+            }],
+            style_table: vec![],
+            diagnostics: vec![],
+        }),
+        CommitOutcome::Applied(_)
+    ));
+    assert!(matches!(
+        wrap_store.apply_commit(&RenderCommit {
+            tab_id: fyre_bridge::FyreTabId(1),
+            sequence: 1,
+            timestamp_ns: 0,
+            ops: vec![],
+            style_table: vec![],
+            diagnostics: vec![],
+        }),
+        CommitOutcome::Applied(_)
+    ));
+    assert_eq!(wrap_store.revision(), 1);
+}
+
+#[test]
+fn c0_c1_escape_sanitization_link_blocking_and_image_ssrf_crlf_guards() {
+    use fyre_ratatui::{CachedImageEntry, FyreImageCache, OscNotificationCapability, OscNotificationProtocol};
+    use std::sync::Arc;
+
+    // 1. C0/C1 ANSI/CSI/OSC escape stripping
+    let hostile = "Safe\x1b[31mRed\x1b]0;pwn\x07\u{009b}2J\u{009d}52;c;ZXY=\u{009c}\r\n\0Title";
+    let clean = sanitize_terminal_text(hostile);
+    assert!(!clean.contains('\x1b'));
+    assert!(!clean.contains('\x07'));
+    assert!(!clean.contains('\r'));
+    assert!(!clean.contains('\n'));
+    assert!(!clean.contains('\0'));
+    assert!(!clean.contains('\u{009b}'));
+    assert!(!clean.contains('\u{009d}'));
+    assert!(clean.contains("Safe"));
+    assert!(clean.contains("Title"));
+
+    // 2. Notification capability strips hostile escape sequences from title/body
+    let notif = Arc::new(OscNotificationCapability::with_protocol(
+        OscNotificationProtocol::Osc777,
+        false,
+    ));
+    let res = notif
+        .invoke(
+            "post",
+            r#"{"title":"Hi\u001b]0;pwn\u0007","body":"Line1\u009b2JLine2"}"#,
+        )
+        .expect("sanitized notification");
+    assert!(!res.contains("pwn"));
+    assert!(!res.contains('\u{009b}'));
+
+    // 3. <Link href="javascript:alert(1)"> MUST NOT navigate and records FYRE-ATTR-001
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route(
+        "/xss",
+        r#"<VStack><Link id="bad-link" href="javascript:alert(1)">Click Evil</Link></VStack>"#,
+    );
+    let mut engine = FyreEngine::with_local_host(host);
+    let tab = engine.create_tab(Some("/xss"));
+    let link_id = engine.session(tab).unwrap().store.find_by_attr_id("bad-link").unwrap().id;
+    engine.dispatch_input(tab, FyreInputEvent::Activate { node_id: link_id });
+    assert_eq!(engine.session(tab).unwrap().current_url, "/xss");
+    assert!(
+        engine
+            .session(tab)
+            .unwrap()
+            .diagnostic_log
+            .entries()
+            .iter()
+            .any(|d| d.code == fyre_bridge::diag_codes::ATTR_SANITIZED)
+    );
+
+    // 4. <AsyncImage> rejects SVG data URI, file://, CRLF injection, and SSRF metadata IP
+    let cache = FyreImageCache::new();
+    for bad_url in [
+        "data:image/svg+xml,<svg onload=alert(1)>",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "http://127.0.0.1:80/a\r\nX-Injected: yes",
+        "http://169.254.169.254/latest/meta-data/",
+    ] {
+        assert!(
+            matches!(cache.resolve(bad_url), CachedImageEntry::Failed(_)),
+            "expected Failed for hostile image URL: {bad_url}"
+        );
+    }
+}
+
+#[test]
+fn manifest_truth_1_to_1_every_registered_element_and_modifier_is_implemented() {
+    let specs = builtin_element_specs();
+    let caps = dialect_capabilities();
+
+    // 1. Exact 1:1 equality between builtin_element_specs() and dialect_capabilities().supported_elements
+    assert_eq!(specs.len(), caps.supported_elements.len());
+    for spec in &specs {
+        assert!(
+            validate_dialect_tag_name(&spec.tag_name).is_ok(),
+            "invalid dialect tag in manifest: {}",
+            spec.tag_name
+        );
+        assert!(
+            !RESERVED_ENVELOPE_TAGS.contains(&spec.tag_name.as_str()),
+            "reserved envelope tag leaked into manifest: {}",
+            spec.tag_name
+        );
+        assert!(
+            caps.supported_elements.contains(&spec.tag_name),
+            "spec tag {} missing from dialect_capabilities",
+            spec.tag_name
+        );
+    }
+
+    // 2. Every single element in DialectManifest renders cleanly with ZERO FYRE-TAG-001/002 diagnostics!
+    let mut session = fyre_ratatui::FyreTabSession::new(
+        fyre_bridge::FyreTabId(1),
+        FyreClientProfile::terminal(FYRE_DIALECT, 80, 12),
+    );
+    for (idx, spec) in specs.iter().enumerate() {
+        let root = FyreSubtreeNode::element(FyreNodeId(1), spec.tag_name.as_str());
+        let commit = RenderCommit {
+            tab_id: fyre_bridge::FyreTabId(1),
+            sequence: (idx as u64) + 1,
+            timestamp_ns: 0,
+            ops: vec![RenderOp::ReplaceRoot { root }],
+            style_table: vec![],
+            diagnostics: vec![],
+        };
+        assert!(matches!(
+            session.store.apply_commit(&commit),
+            CommitOutcome::Applied(_)
+        ));
+        let (_buf, ctx) = render_to_buffer(&session, 80, 12);
+        let unknown: Vec<_> = ctx
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.code == fyre_bridge::diag_codes::TAG_UNKNOWN
+                    || d.code == fyre_bridge::diag_codes::TAG_CASING
+            })
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "Manifest element <{}> emitted unknown/casing diagnostic: {unknown:?}",
+            spec.tag_name
+        );
+    }
+
+    // 3. Every modifier advertised in dialect_capabilities().supported_modifiers is handled by style.rs!
+    for mod_name in &caps.supported_modifiers {
+        let sample = match mod_name.as_str() {
+            "fg" | "bg" | "border_fg" | "border-fg" | "border_bg" | "border-bg"
+            | "border_style" | "focus_fg" | "focus-fg" | "focus_bg" | "focus-bg"
+            | "focus_border" | "focus-border" | "highlight_fg" | "highlight-fg"
+            | "highlight_bg" | "highlight-bg" | "highlight_style" | "gauge_fg" | "gauge-fg"
+            | "gauge_bg" | "gauge-bg" | "gauge_style" => format!("{mod_name}(#38bdf8)"),
+            "border" | "borders" | "border_type" => format!("{mod_name}(rounded)"),
+            "title" | "highlight_symbol" | "highlight-symbol" => format!("{mod_name}(\"Demo\")"),
+            "title_alignment" | "title-alignment" | "align" | "alignment" => {
+                format!("{mod_name}(center)")
+            }
+            "padding" | "gap" | "flex" => format!("{mod_name}(1)"),
+            "width" | "height" | "min_width" | "max_width" | "min_height" | "max_height" => {
+                format!("{mod_name}(10)")
+            }
+            "reset" => "reset;".to_owned(),
+            _ => format!("{mod_name}()"),
+        };
+        let mut style = RatatuiResolvedStyle::default();
+        let mut diags = Vec::new();
+        parse_and_apply_modifiers(&[sample], &mut style, Some(FyreNodeId(1)), &mut diags);
+        assert!(
+            diags.is_empty(),
+            "Manifest modifier `{mod_name}` rejected by style parser: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn physical_trbl_css_env_and_binary_font_face_payload_wired_cleanly() {
+    let mut host = LocalVmlMockHost::default();
+    host.register_static_route("/env", "<Text>Env</Text>");
+    let mut engine = FyreEngine::with_local_host(host);
+    let tab = engine.create_tab(Some("/env"));
+
+    // Physical TRBL FyreCssEnv
+    let env = FyreCssEnv {
+        safe_area_top: 1.0,
+        safe_area_right: 2.0,
+        safe_area_bottom: 3.0,
+        safe_area_left: 4.0,
+        keyboard_height: 0.0,
+    };
+    engine.set_css_env(tab, env);
+    let stored_env = engine.session(tab).unwrap().css_env;
+    assert!((stored_env.safe_area_top - 1.0).abs() < f64::EPSILON);
+    assert!((stored_env.safe_area_right - 2.0).abs() < f64::EPSILON);
+    assert!((stored_env.safe_area_bottom - 3.0).abs() < f64::EPSILON);
+    assert!((stored_env.safe_area_left - 4.0).abs() < f64::EPSILON);
+
+    // Binary FyreFontFacePayload preserves node_id and raw non-UTF-8 font_bytes
+    let raw_woff2 = vec![0x77, 0x4F, 0x46, 0x32, 0xFF, 0xFE, 0x00, 0x80];
+    let payload = FyreFontFacePayload {
+        node_id: FyreNodeId(77),
+        family: "JetBrains Mono".to_owned(),
+        weight: 700,
+        style: FyreFontStyle::Normal,
+        display: FyreFontDisplay::Swap,
+        src_url: Some("https://cdn.fyre.dev/fonts/jbmono.woff2".to_owned()),
+        font_bytes: Some(raw_woff2.clone()),
+    };
+    engine
+        .session_mut(tab)
+        .unwrap()
+        .apply_host_event(FyreHostEvent::FontFace {
+            tab_id: tab,
+            font: payload,
+        });
+    let faces = &engine.session(tab).unwrap().font_faces;
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].node_id, FyreNodeId(77));
+    assert_eq!(faces[0].font_bytes, Some(raw_woff2));
 }

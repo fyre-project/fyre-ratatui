@@ -9,10 +9,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use fyre_bridge::{
     FyreClientProfile, FyreColorScheme, FyreControlState, FyreDialogKind, FyreDialogResponse,
     FyreHost, FyreInputEvent, FyreNodeId, FyreRouteResponse, FyreTabId, LocalVmlMockHost,
-    RenderOp, VSS_MEDIA_TYPE, write_json_string,
+    RenderOp, write_json_string,
 };
 use fyre_ratatui::{
-    FyreEngine, FyreTabSession, RenderContext, rect_contains, render_session_to_buffer,
+    FyreEngine, FyreTabSession, RenderContext, VSS_MEDIA_TYPE, rect_contains,
+    render_session_to_buffer,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -266,6 +267,7 @@ impl ShowcaseController {
         if self.engine.capabilities().take_haptics_visual_flash() {
             self.haptics_flash_ticks = 6;
         }
+        #[cfg(all(debug_assertions, not(doctest)))]
         if self.engine.devtools_server().is_some() {
             self.engine.sync_devtools_snapshot();
         }
@@ -407,7 +409,9 @@ impl ShowcaseController {
         let mut payload = String::from("{\"text\":");
         write_json_string(&mut payload, &source);
         payload.push('}');
-        let res = self.engine.invoke_capability("clipboard", "write", &payload)?;
+        let res = self
+            .engine
+            .invoke_capability("fyre.clipboard", "write", &payload)?;
         self.inspector_copied_ticks = 20;
         if let Ok(fyre_bridge::JsonValue::Object(map)) = fyre_bridge::JsonValue::parse(&res)
             && let Some(fyre_bridge::JsonValue::String(osc)) = map.get("sequence")
@@ -737,7 +741,7 @@ impl ShowcaseController {
                 let order = self.render_ctx.focus_order.clone();
                 if let Some(fid) = self.session_mut().ensure_valid_focus(&order) {
                     self.engine
-                        .dispatch_input(self.tab_id, FyreInputEvent::FocusChanged { node_id: Some(fid) });
+                        .dispatch_input(self.tab_id, FyreInputEvent::Focus { node_id: Some(fid) });
                 }
                 return false;
             }
@@ -776,7 +780,7 @@ impl ShowcaseController {
                     if let Some(fid) = self.session_mut().ensure_valid_focus(&order) {
                         self.engine.dispatch_input(
                             self.tab_id,
-                            FyreInputEvent::FocusChanged { node_id: Some(fid) },
+                            FyreInputEvent::Focus { node_id: Some(fid) },
                         );
                     }
                 } else if let Some(fid) = self.session().focused_node
@@ -982,7 +986,7 @@ impl ShowcaseController {
                     self.session_mut().focused_node = Some(node_id);
                     self.engine.dispatch_input(
                         self.tab_id,
-                        FyreInputEvent::FocusChanged {
+                        FyreInputEvent::Focus {
                             node_id: Some(node_id),
                         },
                     );
@@ -996,7 +1000,7 @@ impl ShowcaseController {
                     self.session_mut().focused_node = Some(node_id);
                     self.engine.dispatch_input(
                         self.tab_id,
-                        FyreInputEvent::FocusChanged {
+                        FyreInputEvent::Focus {
                             node_id: Some(node_id),
                         },
                     );
@@ -1043,7 +1047,7 @@ impl ShowcaseController {
                 self.session_mut().focused_node = Some(next);
                 self.engine.dispatch_input(
                     self.tab_id,
-                    FyreInputEvent::FocusChanged {
+                    FyreInputEvent::Focus {
                         node_id: Some(next),
                     },
                 );
@@ -1057,7 +1061,7 @@ impl ShowcaseController {
         if let Some(next) = self.session_mut().focus_next(&order) {
             self.engine.dispatch_input(
                 self.tab_id,
-                FyreInputEvent::FocusChanged {
+                FyreInputEvent::Focus {
                     node_id: Some(next),
                 },
             );
@@ -1072,7 +1076,7 @@ impl ShowcaseController {
                 self.session_mut().focused_node = Some(last);
                 self.engine.dispatch_input(
                     self.tab_id,
-                    FyreInputEvent::FocusChanged {
+                    FyreInputEvent::Focus {
                         node_id: Some(last),
                     },
                 );
@@ -1082,7 +1086,7 @@ impl ShowcaseController {
         if let Some(prev) = self.session_mut().focus_prev(&order) {
             self.engine.dispatch_input(
                 self.tab_id,
-                FyreInputEvent::FocusChanged {
+                FyreInputEvent::Focus {
                     node_id: Some(prev),
                 },
             );
@@ -1316,7 +1320,11 @@ impl ShowcaseController {
             (cur_idx + len - (delta.unsigned_abs() % len)) % len
         };
         let next_val = options[next_idx].clone();
-        self.apply_control_edit(node_id, &attr_id, FyreControlState::Selection(next_val.clone()));
+        self.apply_control_edit(
+            node_id,
+            &attr_id,
+            FyreControlState::single_selection(next_val.clone()),
+        );
         self.engine.host_mut().emit_ops(
             self.tab_id,
             vec![RenderOp::SetAttribute {
@@ -1397,38 +1405,30 @@ impl ShowcaseController {
     fn apply_control_edit(&mut self, node_id: FyreNodeId, attr_id: &str, state: FyreControlState) {
         if let Ok(mut st) = self.state.lock() {
             match (attr_id, &state) {
-                (
-                    "form-username",
-                    FyreControlState::Text(v) | FyreControlState::TextWithSelection { value: v, .. },
-                ) => st.form_username.clone_from(v),
-                (
-                    "form-password",
-                    FyreControlState::Text(v) | FyreControlState::TextWithSelection { value: v, .. },
-                ) => st.form_password.clone_from(v),
-                ("form-subscribe", FyreControlState::Bool(b)) => st.form_subscribe = *b,
-                (
-                    "form-replicas",
-                    FyreControlState::Number(n) | FyreControlState::NumberWithBounds { value: n, .. },
-                ) => {
+                ("form-username", FyreControlState::Text { value: v, .. }) => {
+                    st.form_username.clone_from(v);
+                }
+                ("form-password", FyreControlState::Text { value: v, .. }) => {
+                    st.form_password.clone_from(v);
+                }
+                ("form-subscribe", FyreControlState::Checked(b)) => st.form_subscribe = *b,
+                ("form-replicas", FyreControlState::Numeric { value: n, .. }) => {
                     #[allow(clippy::cast_possible_truncation)]
                     {
                         st.form_replicas = n.round() as i64;
                     }
                 }
-                ("ctrl-toggle-sync", FyreControlState::Bool(b)) => st.controls_dark_sync = *b,
-                ("ctrl-check-notify", FyreControlState::Bool(b)) => st.controls_notifications = *b,
+                ("ctrl-toggle-sync", FyreControlState::Checked(b)) => st.controls_dark_sync = *b,
+                ("ctrl-check-notify", FyreControlState::Checked(b)) => {
+                    st.controls_notifications = *b;
+                }
                 _ => {}
             }
         }
 
-        // Dispatch live EditControl so host updates DOM + :checked rules immediately.
-        self.engine.dispatch_input(
-            self.tab_id,
-            FyreInputEvent::EditControl {
-                node_id,
-                state: state.clone(),
-            },
-        );
+        // Dispatch live EditControl strictly upward with monotonic edit_revision.
+        self.engine
+            .dispatch_edit_control(self.tab_id, node_id, state.clone());
 
         // Sync live echo labels atomically when editing `/forms`.
         if self.current_route == ShowcaseRoute::Forms {
@@ -1577,7 +1577,11 @@ impl ShowcaseController {
                     .lock()
                     .map(|s| !s.controls_dark_sync)
                     .unwrap_or(true);
-                self.apply_control_edit(node_id, "ctrl-toggle-sync", FyreControlState::Bool(next));
+                self.apply_control_edit(
+                    node_id,
+                    "ctrl-toggle-sync",
+                    FyreControlState::Checked(next),
+                );
                 self.sync_controls_state_dom(Some((node_id, next)));
             }
             "ctrl-check-notify" => {
@@ -1586,7 +1590,11 @@ impl ShowcaseController {
                     .lock()
                     .map(|s| !s.controls_notifications)
                     .unwrap_or(true);
-                self.apply_control_edit(node_id, "ctrl-check-notify", FyreControlState::Bool(next));
+                self.apply_control_edit(
+                    node_id,
+                    "ctrl-check-notify",
+                    FyreControlState::Checked(next),
+                );
                 self.sync_controls_state_dom(Some((node_id, next)));
             }
             "ctrl-radio-braille" | "ctrl-radio-halfblock" | "ctrl-radio-dot" => {
@@ -1630,7 +1638,11 @@ impl ShowcaseController {
                     .lock()
                     .map(|s| !s.form_subscribe)
                     .unwrap_or(true);
-                self.apply_control_edit(node_id, "form-subscribe", FyreControlState::Bool(next));
+                self.apply_control_edit(
+                    node_id,
+                    "form-subscribe",
+                    FyreControlState::Checked(next),
+                );
             }
             "form-replicas" => {
                 let _ = self.adjust_numeric_control(node_id, 1);
@@ -1891,6 +1903,10 @@ impl ShowcaseController {
                     st.lifecycle_status_note = "Offline — served /lifecycle/cached from PWA cache.".to_owned();
                 }
                 self.engine.navigate(self.tab_id, "/lifecycle/cached");
+                self.session_mut().connection_state =
+                    fyre_bridge::FyreConnectionState::Disconnected {
+                        reason: Some("Offline — served from PWA cache".to_owned()),
+                    };
             }
             "life-cache-miss" => {
                 self.engine.host_mut().set_simulated_offline(true);
@@ -2016,7 +2032,11 @@ impl ShowcaseController {
                                 })
                         })
                         .unwrap_or(false);
-                    self.apply_control_edit(node_id, &attr_id, FyreControlState::Bool(!current));
+                    self.apply_control_edit(
+                        node_id,
+                        &attr_id,
+                        FyreControlState::Checked(!current),
+                    );
                 }
                 _ => {}
             },
@@ -2361,7 +2381,7 @@ fn register_all_routes(
     // 01 Counter
     {
         let st = Arc::clone(state);
-        host.register_route("/counter", move |_| {
+        host.register_route("/counter", move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_counter_vml(&guard))
         });
@@ -2369,7 +2389,7 @@ fn register_all_routes(
     // 02 Terminal Native Negotiation
     {
         let st = Arc::clone(state);
-        host.register_route("/terminal-native", move |profile| {
+        host.register_route("/terminal-native", move |profile, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_terminal_native_vml(&guard, profile))
         });
@@ -2377,17 +2397,19 @@ fn register_all_routes(
     // 03 VSS 1.0
     {
         let st = Arc::clone(state);
-        host.register_route("/vss", move |profile| {
+        host.register_route("/vss", move |profile, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_vss_vml(&guard, profile))
         });
     }
     // 04 Typography
-    host.register_route("/typography", |_| FyreRouteResponse::vml(build_typography_vml()));
+    host.register_route("/typography", |_, _| {
+        FyreRouteResponse::vml(build_typography_vml())
+    });
     // 05 Controls
     {
         let st = Arc::clone(state);
-        host.register_route("/controls", move |_| {
+        host.register_route("/controls", move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_controls_vml(&guard))
         });
@@ -2395,19 +2417,19 @@ fn register_all_routes(
     // 06 Forms
     {
         let st = Arc::clone(state);
-        host.register_route("/forms", move |_| {
+        host.register_route("/forms", move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_forms_vml(&guard))
         });
     }
     // 07 Layout
-    host.register_route("/layout", |profile| {
+    host.register_route("/layout", |profile, _| {
         FyreRouteResponse::vml(build_layout_vml(profile))
     });
     // 08 Collections
     {
         let st = Arc::clone(state);
-        host.register_route("/collections", move |_| {
+        host.register_route("/collections", move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_collections_vml(&guard))
         });
@@ -2415,7 +2437,7 @@ fn register_all_routes(
     // 09 Charts
     {
         let st = Arc::clone(state);
-        host.register_route("/charts", move |_| {
+        host.register_route("/charts", move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_charts_vml(&guard))
         });
@@ -2424,7 +2446,7 @@ fn register_all_routes(
     {
         let st = Arc::clone(state);
         let tick = Arc::clone(anim_tick);
-        host.register_route("/animations", move |_| {
+        host.register_route("/animations", move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             let t = tick.lock().map(|g| *g).unwrap_or(0);
             FyreRouteResponse::vml(build_animations_vml(&guard, t))
@@ -2435,7 +2457,7 @@ fn register_all_routes(
         let st = Arc::clone(state);
         let depth = Arc::clone(nav_depth);
         let sub = subpath.to_owned();
-        host.register_route(subpath, move |_| {
+        host.register_route(subpath, move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             let (d, back) = depth.lock().map(|g| *g).unwrap_or((1, false));
             FyreRouteResponse::vml(build_navigation_vml(&guard, &sub, d, back))
@@ -2444,22 +2466,22 @@ fn register_all_routes(
     // 12 Lifecycle + cached/status routes
     {
         let st = Arc::clone(state);
-        host.register_route("/lifecycle", move |_| {
+        host.register_route("/lifecycle", move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_lifecycle_vml(&guard, false, 1))
         });
     }
-    host.register_route("/lifecycle/cached", |_| {
+    host.register_route("/lifecycle/cached", |_, _| {
         FyreRouteResponse::vml(build_lifecycle_cached_vml())
     });
-    host.register_route("/lifecycle/status-503", |_| {
+    host.register_route("/lifecycle/status-503", |_, _| {
         FyreRouteResponse::service_unavailable("Upstream VML shard temporarily unavailable (503).")
     });
     // 13 Resiliency
     {
         let st = Arc::clone(state);
         let diags = Arc::clone(latest_diags);
-        host.register_route("/resiliency", move |_| {
+        host.register_route("/resiliency", move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             let d = diags.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_resiliency_vml(&guard, d.len(), &d))
@@ -2468,7 +2490,7 @@ fn register_all_routes(
     // 14 Benchmark
     {
         let st = Arc::clone(state);
-        host.register_route("/benchmark", move |_| {
+        host.register_route("/benchmark", move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_benchmark_vml(&guard))
         });
@@ -2476,7 +2498,7 @@ fn register_all_routes(
     // 15 Media & Icons
     {
         let st = Arc::clone(state);
-        host.register_route("/media", move |profile| {
+        host.register_route("/media", move |profile, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_media_vml(&guard, profile))
         });
@@ -2484,7 +2506,7 @@ fn register_all_routes(
     // 16 Indicators
     {
         let st = Arc::clone(state);
-        host.register_route("/indicators", move |_| {
+        host.register_route("/indicators", move |_, _| {
             let guard = st.lock().map(|g| g.clone()).unwrap_or_default();
             FyreRouteResponse::vml(build_indicators_vml(&guard))
         });

@@ -9,11 +9,13 @@
 use std::sync::Arc;
 
 use fyre_ratatui::fyre_bridge::{
-    FYRE_DIALECT, FyreClientProfile, FyreHost, FyreLifecycleTemplateKind,
-    FyreLifecycleTemplateStore, LocalVmlMockHost, VML_MEDIA_TYPE, VSS_MEDIA_TYPE,
-    parse_accept_header,
+    FyreClientProfile, FyreHost, FyreLifecycleTemplateKind, FyreLifecycleTemplateStore,
+    LocalVmlMockHost, parse_accept_header,
 };
-use fyre_ratatui::{FyreEngine, Osc52ClipboardCapability, render_to_string};
+use fyre_ratatui::{
+    FYRE_DIALECT, FyreEngine, Osc52ClipboardCapability, VML_MEDIA_TYPE, VSS_MEDIA_TYPE,
+    render_to_string,
+};
 
 const HOME_VML: &str = r#"<!doctype ratatui+vml>
 <vml>
@@ -53,9 +55,10 @@ const UNCAUGHT_ROUTE_VML: &str = r#"<!doctype ratatui+vml>
 
 fn main() {
     // 1. RFC 9110 Accept content negotiation
-    let profile = FyreClientProfile::default();
+    let profile = FyreClientProfile::terminal(FYRE_DIALECT, 80, 24);
     let header = profile.accept_header();
-    let negotiated = parse_accept_header(&header).expect("parses text/ratatui+vml Accept header");
+    let negotiated =
+        parse_accept_header(&header, FYRE_DIALECT).expect("parses text/ratatui+vml Accept header");
     println!("Accept header: {header}");
     println!(
         "Negotiated dialect: {} ({VML_MEDIA_TYPE} / {VSS_MEDIA_TYPE}, target={:?})",
@@ -68,9 +71,8 @@ fn main() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 
     let mut host = LocalVmlMockHost::new(profile);
-    if let Some(store) = host.lifecycle_templates_mut() {
-        store.set_cache_dir(Some(cache_dir.clone()));
-    }
+    host.lifecycle_templates_mut()
+        .set_cache_dir(Some(cache_dir.clone()));
     host.register_static_route("https://starter.fyre.dev/", HOME_VML);
     host.mark_cached_route("https://starter.fyre.dev/", HOME_VML);
     host.register_static_route("https://starter.fyre.dev/live-only", UNCAUGHT_ROUTE_VML);

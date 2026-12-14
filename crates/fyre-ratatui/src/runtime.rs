@@ -1,8 +1,9 @@
 //! Runtime parity utilities:
-//! - [`FyreDeepLinkRouter`]: custom scheme & route pattern deep-link resolver (`FYRE-NAV-003`).
+//! - [`FyreDeepLinkRouter`]: hardened custom-scheme & route-pattern deep-link resolver (`FYRE-NAV-003`).
 //! - [`FyreRestorableSessionState`]: bounded 64 KiB JSON session snapshot & restoration.
 //! - [`FyreReachabilityMonitor`]: injectable + TCP/env network reachability monitor with `auto_reload_on_reconnect`.
-//! - [`probe_terminal_color_scheme`]: timeout-guarded OSC-11 light/dark probe with `COLORFGBG`/`FYRE_COLOR_SCHEME` fallback.
+//! - [`detect_terminal_profile`] & [`probe_terminal_color_scheme`]: timeout-guarded OSC-11 light/dark probe
+//!   and terminal capability helpers over shared [`fyre_bridge::FyreClientProfile`].
 
 use std::collections::BTreeMap;
 use std::env;
@@ -12,9 +13,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fyre_bridge::{
-    FyreClientProfile, FyreColorScheme, FyreDiagnostic, FyreReachabilityState, JsonValue,
-    diag_codes, parse_osc11_rgb_response, resolve_color_scheme_with_osc11,
+    FyreClientProfile, FyreColorDepth, FyreColorScheme, FyreDiagnostic, FyreReachabilityState,
+    JsonValue, UrlContext, diag_codes, parse_osc11_rgb_response, resolve_color_scheme_with_osc11,
+    sanitize_url,
 };
+
+use crate::FYRE_DIALECT;
 
 /// Maximum serialized UTF-8 byte length of [`FyreRestorableSessionState`] (64 KiB).
 pub const MAX_RESTORABLE_STATE_BYTES: usize = 64 * 1024;
@@ -22,7 +26,54 @@ pub const MAX_RESTORABLE_STATE_BYTES: usize = 64 * 1024;
 pub const RESTORABLE_STATE_SCHEMA_VERSION: u32 = 1;
 
 // ============================================================================
-// 1. Deep-Link URL Router (`FyreDeepLinkRouter`)
+// Terminal Client Profile Accessors
+// ============================================================================
+
+/// Returns the negotiated terminal column width from `profile`.
+#[must_use]
+pub fn profile_cols(profile: &FyreClientProfile) -> u16 {
+    profile
+        .cols
+        .unwrap_or_else(|| u16::try_from(profile.width).unwrap_or(80).max(1))
+}
+
+/// Returns the negotiated terminal row height from `profile`.
+#[must_use]
+pub fn profile_rows(profile: &FyreClientProfile) -> u16 {
+    profile
+        .rows
+        .unwrap_or_else(|| u16::try_from(profile.height).unwrap_or(24).max(1))
+}
+
+/// Returns the negotiated terminal color depth (defaults to [`FyreColorDepth::TrueColor`]).
+#[must_use]
+pub fn profile_color_depth(profile: &FyreClientProfile) -> FyreColorDepth {
+    profile.color_depth.unwrap_or(FyreColorDepth::TrueColor)
+}
+
+/// Returns whether Unicode box-drawing glyphs are enabled (defaults to `true`).
+#[must_use]
+pub fn profile_unicode(profile: &FyreClientProfile) -> bool {
+    profile.unicode.unwrap_or(true)
+}
+
+/// Returns whether SGR mouse tracking is enabled (defaults to `true`).
+#[must_use]
+pub fn profile_mouse(profile: &FyreClientProfile) -> bool {
+    profile.mouse.unwrap_or(true)
+}
+
+/// Returns the terminal `$TERM` token from `profile.extra_params`.
+#[must_use]
+pub fn profile_term(profile: &FyreClientProfile) -> &str {
+    profile
+        .extra_params
+        .get("term")
+        .map_or("xterm-256color", String::as_str)
+}
+
+// ============================================================================
+// 1. Hardened Deep-Link URL Router (`FyreDeepLinkRouter`)
 // ============================================================================
 
 /// Resolved deep-link destination matched by [`FyreDeepLinkRouter`].
@@ -33,7 +84,8 @@ pub struct DeepLinkMatch {
     pub query: BTreeMap<String, String>,
 }
 
-type DeepLinkHandler = Arc<dyn Fn(&BTreeMap<String, String>, &BTreeMap<String, String>) -> String + Send + Sync>;
+type DeepLinkHandler =
+    Arc<dyn Fn(&BTreeMap<String, String>, &BTreeMap<String, String>) -> String + Send + Sync>;
 
 #[derive(Clone)]
 struct DeepLinkRule {
@@ -43,7 +95,17 @@ struct DeepLinkRule {
     handler: DeepLinkHandler,
 }
 
-/// URL deep-link router mapping external URIs (`fyre://...`, `https://...`) to internal Fyre routes.
+const FORBIDDEN_DEEP_LINK_SCHEMES: &[&str] = &[
+    "javascript",
+    "vbscript",
+    "data",
+    "file",
+    "intent",
+    "content",
+];
+
+/// Hardened URL deep-link router mapping external URIs (`fyre://...`, `https://...`) to internal
+/// Fyre routes while rejecting control chars, CRLF, backslashes, userinfo, traversal, and unsafe schemes.
 #[derive(Default, Clone)]
 pub struct FyreDeepLinkRouter {
     allowed_schemes: Vec<String>,
@@ -69,10 +131,13 @@ impl FyreDeepLinkRouter {
         }
     }
 
-    /// Registers an additional permitted URL scheme (e.g., `"myapp"`).
+    /// Registers an additional permitted URL scheme (e.g., `"myapp"`), ignoring forbidden schemes.
     pub fn allow_scheme(&mut self, scheme: impl Into<String>) {
         let s = scheme.into().trim().to_ascii_lowercase();
-        if !s.is_empty() && !self.allowed_schemes.contains(&s) {
+        if !s.is_empty()
+            && !FORBIDDEN_DEEP_LINK_SCHEMES.contains(&s.as_str())
+            && !self.allowed_schemes.contains(&s)
+        {
             self.allowed_schemes.push(s);
         }
     }
@@ -109,11 +174,34 @@ impl FyreDeepLinkRouter {
     /// Resolves `raw_url` into a [`DeepLinkMatch`] or returns a `FYRE-NAV-003` diagnostic on
     /// rejected/malformed/unmatched deep links.
     pub fn resolve(&self, raw_url: &str) -> Result<DeepLinkMatch, FyreDiagnostic> {
+        // Reject raw control/C1 bytes and backslashes before parsing.
+        if raw_url.chars().any(|c| {
+            let cp = c as u32;
+            cp < 0x20 || cp == 0x7F || (0x80..=0x9F).contains(&cp) || c == '\\'
+        }) {
+            return Err(FyreDiagnostic::warning(
+                diag_codes::NAV_ERROR,
+                "Rejected deep-link URL containing control characters or backslash.",
+            ));
+        }
+
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
             return Err(FyreDiagnostic::warning(
                 diag_codes::NAV_ERROR,
                 "Deep-link URL is empty.",
+            ));
+        }
+        if trimmed.starts_with("//") {
+            return Err(FyreDiagnostic::warning(
+                diag_codes::NAV_ERROR,
+                format!("Rejected protocol-relative deep-link URI '{trimmed}'."),
+            ));
+        }
+        if contains_forbidden_percent_escape(trimmed) {
+            return Err(FyreDiagnostic::warning(
+                diag_codes::NAV_ERROR,
+                format!("Rejected deep-link URI with percent-encoded control/backslash: '{trimmed}'."),
             ));
         }
 
@@ -124,10 +212,22 @@ impl FyreDeepLinkRouter {
             )
         })?;
         let scheme_lower = scheme.trim().to_ascii_lowercase();
-        if !self.allowed_schemes.iter().any(|s| s == &scheme_lower) {
+        if FORBIDDEN_DEEP_LINK_SCHEMES.contains(&scheme_lower.as_str())
+            || !self.allowed_schemes.iter().any(|s| s == &scheme_lower)
+        {
             return Err(FyreDiagnostic::warning(
                 diag_codes::NAV_ERROR,
                 format!("Rejected disallowed deep-link scheme '{scheme_lower}' in '{trimmed}'."),
+            ));
+        }
+
+        // For standard schemes (`http`, `https`, `fyre`), delegate directly to `sanitize_url` as well.
+        if matches!(scheme_lower.as_str(), "http" | "https" | "fyre")
+            && let Err(err) = sanitize_url(trimmed, UrlContext::DeepLink)
+        {
+            return Err(FyreDiagnostic::warning(
+                diag_codes::NAV_ERROR,
+                format!("Rejected unsafe deep-link URI '{trimmed}': {err}"),
             ));
         }
 
@@ -137,6 +237,19 @@ impl FyreDeepLinkRouter {
             Some(idx) => (&before_query[..idx], &before_query[idx..]),
             None => (before_query, "/"),
         };
+        if host_raw.is_empty() || host_raw.contains('@') {
+            return Err(FyreDiagnostic::warning(
+                diag_codes::NAV_ERROR,
+                format!("Rejected deep-link URI with missing authority or userinfo: '{trimmed}'."),
+            ));
+        }
+        if has_dot_segment_traversal(path_raw) {
+            return Err(FyreDiagnostic::warning(
+                diag_codes::NAV_ERROR,
+                format!("Rejected deep-link URI with dot-segment traversal: '{trimmed}'."),
+            ));
+        }
+
         let host_lower = host_raw.trim().to_ascii_lowercase();
         let path_segs: Vec<&str> = path_raw
             .trim_matches('/')
@@ -180,7 +293,7 @@ impl FyreDeepLinkRouter {
             }
         }
 
-        // Default pass-through for `fyre://route/<path>` or `fyre://<host>/<path>` when no explicit rule matched.
+        // Default pass-through for `fyre://<host>/<path>` when no explicit rule matched.
         if scheme_lower == "fyre" && !path_raw.is_empty() && path_raw != "/" {
             return Ok(DeepLinkMatch {
                 route: path_raw.to_owned(),
@@ -196,6 +309,61 @@ impl FyreDeepLinkRouter {
     }
 }
 
+fn contains_forbidden_percent_escape(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded < 0x20 || decoded == 0x7F || decoded == b'\\' {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_dot_segment_traversal(path: &str) -> bool {
+    for seg in path.split('/') {
+        let mut decoded = String::with_capacity(seg.len());
+        let bytes = seg.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+            {
+                let b = (hi << 4) | lo;
+                if b.is_ascii() {
+                    decoded.push(b as char);
+                    i += 3;
+                    continue;
+                }
+            }
+            decoded.push(bytes[i] as char);
+            i += 1;
+        }
+        if decoded == "." || decoded == ".." {
+            return true;
+        }
+    }
+    false
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 // ============================================================================
 // 2. Bounded 64 KiB JSON Restorable Session State
 // ============================================================================
@@ -207,7 +375,7 @@ pub struct RestorableTabState {
     pub current_url: String,
     pub history: Vec<String>,
     pub entry_index: usize,
-    pub scroll_offset: u16,
+    pub scroll_offset: u32,
     pub focused_attr_id: Option<String>,
 }
 
@@ -292,16 +460,31 @@ impl FyreRestorableSessionState {
                     continue;
                 };
                 let tab_id = obj.get("tabId").and_then(JsonValue::as_u64).unwrap_or(1);
-                let current_url = obj
+                let raw_url = obj
                     .get("currentUrl")
                     .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let history = obj
-                    .get("history")
-                    .and_then(JsonValue::as_array)
-                    .map(|h| h.iter().filter_map(JsonValue::as_str).map(str::to_owned).collect())
-                    .unwrap_or_default();
+                    .unwrap_or("");
+                let current_url = if raw_url.is_empty() {
+                    String::new()
+                } else {
+                    sanitize_url(raw_url, UrlContext::Navigation).map_err(|err| {
+                        FyreDiagnostic::warning(
+                            diag_codes::NAV_ERROR,
+                            format!("Rejected unsafe URL in restorable session '{raw_url}': {err}"),
+                        )
+                    })?
+                };
+                let mut history = Vec::new();
+                if let Some(h_arr) = obj.get("history").and_then(JsonValue::as_array) {
+                    for h_item in h_arr {
+                        if let Some(h_url) = h_item.as_str()
+                            && !h_url.is_empty()
+                            && let Ok(safe) = sanitize_url(h_url, UrlContext::Navigation)
+                        {
+                            history.push(safe);
+                        }
+                    }
+                }
                 let entry_index = obj
                     .get("entryIndex")
                     .and_then(JsonValue::as_u64)
@@ -310,7 +493,7 @@ impl FyreRestorableSessionState {
                 let scroll_offset = obj
                     .get("scrollOffset")
                     .and_then(JsonValue::as_u64)
-                    .and_then(|v| u16::try_from(v).ok())
+                    .and_then(|v| u32::try_from(v).ok())
                     .unwrap_or(0);
                 let focused_attr_id = obj
                     .get("focusedAttrId")
@@ -537,11 +720,54 @@ pub fn probe_terminal_color_scheme(timeout: Duration) -> FyreColorScheme {
     resolve_color_scheme_with_osc11(osc11)
 }
 
-/// Detects a complete [`FyreClientProfile`] from the live terminal including safe OSC-11 probing.
+/// Detects a complete terminal [`FyreClientProfile`] from environment variables and safe OSC-11 probing.
 #[must_use]
 pub fn detect_terminal_profile(cols: u16, rows: u16, osc11_timeout: Duration) -> FyreClientProfile {
-    let mut profile = FyreClientProfile::detect_from_env(cols, rows);
+    let mut profile = FyreClientProfile::terminal(FYRE_DIALECT, cols, rows);
+
+    let term = env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_owned());
+    let term_lower = term.to_ascii_lowercase();
+    let colorterm = env::var("COLORTERM").unwrap_or_default().to_ascii_lowercase();
+
+    let depth = if env::var_os("NO_COLOR").is_some() || term_lower == "dumb" {
+        FyreColorDepth::Mono
+    } else if let Ok(explicit) = env::var("FYRE_COLOR_DEPTH")
+        && let Some(parsed) = FyreColorDepth::from_wire(&explicit)
+    {
+        parsed
+    } else if colorterm.contains("truecolor") || colorterm.contains("24bit") {
+        FyreColorDepth::TrueColor
+    } else if term_lower.contains("256color") {
+        FyreColorDepth::Ansi256
+    } else if term_lower.contains("color") || term_lower.contains("ansi") || term_lower.contains("xterm") {
+        FyreColorDepth::Ansi16
+    } else {
+        FyreColorDepth::TrueColor
+    };
+
+    let lang = env::var("LC_ALL")
+        .or_else(|_| env::var("LC_CTYPE"))
+        .or_else(|_| env::var("LANG"))
+        .unwrap_or_else(|_| "en_US.UTF-8".to_owned());
+    let unicode = if let Ok(v) = env::var("FYRE_UNICODE") {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    } else {
+        term_lower != "dumb" && lang.to_ascii_uppercase().contains("UTF")
+    };
+    let mouse = if let Ok(v) = env::var("FYRE_MOUSE") {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    } else {
+        term_lower != "dumb"
+    };
+    let reduced_motion = env::var("FYRE_REDUCED_MOTION")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+    profile.color_depth = Some(depth);
+    profile.unicode = Some(unicode);
+    profile.mouse = Some(mouse);
+    profile.reduced_motion = reduced_motion;
     profile.color_scheme = probe_terminal_color_scheme(osc11_timeout);
+    profile.extra_params.insert("term".to_owned(), term);
     profile
 }
 
@@ -611,9 +837,11 @@ fn try_probe_osc11_unix(timeout: Duration) -> Option<FyreColorScheme> {
     }
     let _nb_guard = NonBlockGuard { fd, orig_flags };
 
-    let mut stdout = io::stdout();
-    stdout.write_all(b"\x1b]11;?\x07").ok()?;
-    stdout.flush().ok()?;
+    {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(b"\x1b]11;?\x07").ok()?;
+        stdout.flush().ok()?;
+    }
 
     let deadline = Instant::now() + timeout;
     let mut collected = String::new();

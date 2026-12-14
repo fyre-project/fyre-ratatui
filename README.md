@@ -20,18 +20,18 @@ Fyre Ratatui translates live server-driven VML trees, atomic `RenderOp` diffs, a
 | **VML Media Type** | `text/ratatui+vml` (legacy alias `application/ratatui+vml`) |
 | **VSS Media Type** | `text/ratatui+vss` (legacy alias `application/ratatui+vss`, generic `text/vss`) |
 | **Doctype** | `<!doctype ratatui+vml>` (or `<!doctype vml>`) |
-| **Accept Header** | `Accept: text/ratatui+vml; target=desktop; color-depth=truecolor; color-scheme=dark; cols=120; rows=36; unicode=true; mouse=true; locale=en-US; os=macos` |
+| **Accept Header** | `Accept: text/ratatui+vml; target=terminal; color-depth=truecolor; color-scheme=dark; cols=120; rows=36; unicode=true; mouse=true; locale=en-US; os=macos` |
 
 ## Architecture
 
 | Crate | Purpose |
 | --- | --- |
-| **`crates/fyre-bridge`** | Zero-dependency Rust bridge crate delegating VML 2.0 parsing/serialization (with strict XXE/DTD guards), VSS 1.0 Core cascade resolution (`@import`, `@layer`, `@media`, `@supports`, `&` nesting, `--*` tokens, `var()`, `attr()`, `reset;`, interned `style_table` diffs), RFC 9110 `FyreClientProfile` negotiation, and `LocalVmlMockHost` over `FYRE_WIRE_V1` FFI to the shared Zig `crane-mock` static library (`libcrane_mock.a`), paired with VML §5 4-tier `FyreLifecycleTemplateStore`. |
-| **`crates/fyre-ratatui`** | O(1) reactive `FyreStore`, authentic Ratatui VSS modifier parser (`RatatuiResolvedStyle`), `FyreTabSession` / `FyreEngine`, native Ratatui `Frame` widget renderer (layouts, typography, controls, `Table`, `List`, `Gauge`, `LineGauge`, `Sparkline`, `BarChart`, Braille `Canvas`, animations, `Clear`-backed modals/dialogs/lifecycle overlays), mouse hit-testing, and `TestBackend` snapshot/ANSI helpers. |
-| **`crates/fyre-showcase-kit`** | Interactive **14-screen showcase** (`ShowcaseApp`, `ShowcaseController`, fixtures, `/styles/ratatui.vss` + `/styles/tokens.vss`), adaptive sidebar (`>= 90` cols) / compact top strip (`< 90` cols), and 3-tab Source Inspector (`i`). |
-| **`crates/fyre-showcase-cli`** | `fyre-ratatui` binary with panic-safe `crossterm` event loop and deterministic headless `TestBackend` `--dump` mode. |
+| **`fyre-bridge` (`v0.3.0`)** | Shared hardened Rust bridge crate (`github.com/fyre-project/fyre-bridge-rs`) providing panic-safe `catch_unwind` FFI trampolines over `FYRE_WIRE_V1` to `crane-mock v0.3.0` (`libcrane_mock.a`), atomic `NodeStore` with `u64::MAX -> 1` sequence wraparound, bounded `DecodeBudget`, URL sanitization, `devtools_guard`, RFC 9110 `FyreClientProfile` negotiation, and origin-keyed VML §5 `FyreLifecycleTemplateStore`. |
+| **`crates/fyre-ratatui`** | Atomic unidirectional `FyreStore`, authentic Ratatui VSS modifier parser (`RatatuiResolvedStyle`), `FyreTabSession` / `FyreEngine`, viewport-windowed O(visible_rows) native Ratatui `Frame` widget renderer (72 manifest-verified elements including `Table`, `List`, `LazyVStack`, `Gauge`, `LineGauge`, `Sparkline`, `BarChart`, Braille `Canvas`, animations, `Clear`-backed modals/dialogs/lifecycle overlays), canonical `fyre.*` capabilities, C0/C1 escape sanitization, debug-only authenticated DevTools, mouse hit-testing, and `TestBackend` snapshot/ANSI helpers. |
+| **`crates/fyre-showcase-kit`** | Interactive **16-screen showcase** (`ShowcaseApp`, `ShowcaseController`, fixtures, `/styles/ratatui.vss` + `/styles/tokens.vss`), adaptive sidebar (`>= 90` cols) / compact top strip (`< 90` cols), and 3-tab Source Inspector (`i`). |
+| **`crates/fyre-showcase-cli`** | `fyre-ratatui` binary with panic- and signal-safe `crossterm` event loop, benchmark runner (`--bench`), and deterministic headless `TestBackend` `--dump` mode. |
 
-## 14-Screen Showcase Catalog
+## 16-Screen Showcase Catalog
 
 | # | Route | Screen | Highlights |
 | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ Fyre Ratatui translates live server-driven VML trees, atomic `RenderOp` diffs, a
 | 03 | `/vss` | View Style Sheets (VSS) | `/styles/ratatui.vss` + `@import /styles/tokens.vss` + inline `<style>`, `@layer`, `@media`, `@supports`, `&` nesting, `var()`, `attr()`, `reset;` |
 | 04 | `/typography` | Typography & Formatters | Nested `<Span>` styles, `<Markdown>`, `<Badge>`, `<Code>`, currency/percent/number formatters |
 | 05 | `/controls` | Controls & Dialogs | Button variants, `Checkbox`, `RadioGroup`, live echo, and `Clear`-backed `Alert`/`Confirm`/`Prompt` dialogs |
-| 06 | `/forms` | Interactive Forms | Two-way `TextInput`, password masking, `Checkbox`, `Stepper`, live echo & Reset |
+| 06 | `/forms` | Interactive Forms | Unidirectional `EditControl` `TextInput`, password masking, `Checkbox`, `Stepper`, live echo & Reset |
 | 07 | `/layout` | Adaptive Layouts | `VStack`, `HStack`, `Grid`, and `Block` borders (`plain`, `rounded`, `double`, `thick`) |
 | 08 | `/collections` | Lists, Tables & Tabs | Selectable `List`, native Ratatui `Table`, and live `Tabs` filtering |
 | 09 | `/charts` | Charts & Braille Canvas | Native `Gauge`, `LineGauge`, `Sparkline`, `BarChart`, and Braille `Canvas` shapes/sine wave |
@@ -49,6 +49,8 @@ Fyre Ratatui translates live server-driven VML trees, atomic `RenderOp` diffs, a
 | 12 | `/lifecycle` | Lifecycle & PWA | VML `<head>` lifecycle templates, PWA offline cache hit/miss, HTTP 503 error recovery & `action="retry"` |
 | 13 | `/resiliency` | Resiliency Lab | Fault-isolated unknown tags, casing typos, and invalid modifiers with live diagnostics |
 | 14 | `/benchmark` | 200-Op Burst Benchmark | 200 atomic `RenderOp::SetText` mutations across 20 live rows with nearest-rank `p50`/`p95` latency |
+| 15 | `/media` | Media, AsyncImage & Icons | Half-block TrueColor (`▀/▄`) & ASCII `<AsyncImage>` bitmaps, `<Image systemName>`, safe alt fallbacks |
+| 16 | `/indicators` | Indicators & Status | `<Gauge>`, `<LineGauge>`, `<ProgressBar>`, `<Spinner>`, `<StatusBadge>`, and WAI-ARIA live regions |
 
 ## Quick Start
 
@@ -68,7 +70,7 @@ Fyre Ratatui translates live server-driven VML trees, atomic `RenderOp` diffs, a
 # Build release/debug binary
 ./scripts/run-showcase.sh build
 
-# Launch the interactive 14-screen showcase
+# Launch the interactive 16-screen showcase
 ./scripts/run-showcase.sh run --route /vss
 
 # Deterministic headless TestBackend dumps
@@ -80,10 +82,10 @@ Fyre Ratatui translates live server-driven VML trees, atomic `RenderOp` diffs, a
 ### Rendering `text/ratatui+vml` & `text/ratatui+vss` in Rust
 
 ```rust
-use fyre_bridge::LocalVmlMockHost;
-use fyre_ratatui::{FyreEngine, render_to_string};
+use fyre_bridge::{FyreClientProfile, LocalVmlMockHost};
+use fyre_ratatui::{FYRE_DIALECT, FyreEngine, render_to_string};
 
-let mut host = LocalVmlMockHost::new();
+let mut host = LocalVmlMockHost::new(FyreClientProfile::terminal(FYRE_DIALECT, 100, 24));
 host.register_stylesheet(
     "/styles/app.vss",
     "text/ratatui+vss",
@@ -110,8 +112,8 @@ host.register_static_route(
     </vml>"#,
 );
 
-let mut engine = FyreEngine::new(host);
-let tab_id = engine.open_tab("https://app.fyre.local/hello");
+let mut engine = FyreEngine::with_local_host(host);
+let tab_id = engine.create_tab(Some("https://app.fyre.local/hello"));
 let frame = render_to_string(engine.session(tab_id).unwrap(), 100, 24);
 println!("{frame}");
 ```

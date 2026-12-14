@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/fyre-bridge",
     "crates/fyre-ratatui",
     "crates/fyre-showcase-kit",
     "crates/fyre-showcase-cli",
@@ -17,6 +16,6 @@ rust-version = "1.85"
 [workspace.dependencies]
 ratatui = "0.30.2"
 crossterm = "0.29.0"
-fyre-bridge = { path = "crates/fyre-bridge" }
+fyre-bridge = { version = "0.3.0", git = "https://github.com/fyre-project/fyre-bridge-rs.git", tag = "v0.3.0" }
 fyre-ratatui = { path = "crates/fyre-ratatui" }
 fyre-showcase-kit = { path = "crates/fyre-showcase-kit" }

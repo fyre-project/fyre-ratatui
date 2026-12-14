@@ -1,8 +1,13 @@
-//! Native terminal capability bridge (`FyreCapability`) with 4 built-in TUI capabilities:
-//! - [`Osc52ClipboardCapability`] (`"clipboard"`): OSC-52 terminal clipboard + in-memory buffer.
-//! - [`BellHapticsCapability`] (`"haptics"`): BEL (`\x07`) + visual flash flag.
-//! - [`OscNotificationCapability`] (`"notifications"`): OSC-9 / OSC-777 / OSC-99 terminal notifications.
-//! - [`TuiFilePickerCapability`] (`"fyre.filePicker"`, alias `"file_picker"`): interactive TUI file browser modal + injectable test picker.
+//! Native terminal capability bridge (`FyreCapability`), C0/C1/ANSI/OSC terminal escape
+//! sanitizers, and all 7 canonical `fyre.*` capabilities conforming to `SPEC.md` §8.2 and
+//! `fyre-tck/fixtures/capabilities/schemas.json`:
+//! - [`Osc52ClipboardCapability`] (`"fyre.clipboard"`): `read`, `write` (OSC-52 + in-memory buffer).
+//! - [`TuiFilePickerCapability`] (`"fyre.filePicker"`): user-initiated `pick` ONLY (directory listing forbidden).
+//! - [`TuiShareCapability`] (`"fyre.share"`): `share` with strict `http`/`https` URL sanitization.
+//! - [`BellHapticsCapability`] (`"fyre.haptics"`): `trigger` with canonical `style` validation.
+//! - [`UnavailableGeolocationCapability`] (`"fyre.geolocation"`): honest `{"error":"unavailable"}`.
+//! - [`UnavailableMotionCapability`] (`"fyre.motion"`): honest `{"error":"unavailable"}`.
+//! - [`OscNotificationCapability`] (`"fyre.notifications"`): `requestPermission`, `post` (OSC-9/777/99).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,28 +16,160 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use fyre_bridge::{JsonValue, write_json_string};
+use fyre_bridge::{JsonValue, UrlContext, capability_ids, sanitize_url, write_json_string};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 
-/// Canonical capability identifier for the built-in interactive TUI file picker (SPEC §8.2).
-pub const FILE_PICKER_CAPABILITY_ID: &str = "fyre.filePicker";
+/// Canonical capability ID for terminal clipboard (`SPEC.md` §8.2).
+pub const CLIPBOARD_CAPABILITY_ID: &str = capability_ids::CLIPBOARD;
+/// Canonical capability ID for user-initiated TUI file picker (`SPEC.md` §8.2).
+pub const FILE_PICKER_CAPABILITY_ID: &str = capability_ids::FILE_PICKER;
+/// Canonical capability ID for URL/text sharing (`SPEC.md` §8.2).
+pub const SHARE_CAPABILITY_ID: &str = capability_ids::SHARE;
+/// Canonical capability ID for terminal haptics (`SPEC.md` §8.2).
+pub const HAPTICS_CAPABILITY_ID: &str = capability_ids::HAPTICS;
+/// Canonical capability ID for geolocation (`SPEC.md` §8.2).
+pub const GEOLOCATION_CAPABILITY_ID: &str = capability_ids::GEOLOCATION;
+/// Canonical capability ID for IMU motion (`SPEC.md` §8.2).
+pub const MOTION_CAPABILITY_ID: &str = capability_ids::MOTION;
+/// Canonical capability ID for terminal OSC notifications (`SPEC.md` §8.2).
+pub const NOTIFICATIONS_CAPABILITY_ID: &str = capability_ids::NOTIFICATIONS;
 
-/// Normalizes legacy/alias capability identifiers to their canonical IDs.
+/// Returns `true` iff `capability_id` is one of the 7 exact canonical `fyre.*` IDs.
 #[must_use]
-pub fn canonical_capability_id(capability_id: &str) -> &str {
-    match capability_id {
-        "file_picker" | "file-picker" => FILE_PICKER_CAPABILITY_ID,
-        other => other,
+pub fn is_canonical_capability_id(capability_id: &str) -> bool {
+    capability_ids::ALL_CANONICAL.contains(&capability_id)
+}
+
+/// Strips ANSI CSI/OSC/DCS escape sequences and ALL C0 (`0x00..=0x1F`), DEL (`0x7F`), and
+/// C1 (`\u{0080}..=\u{009F}`) terminal control characters from untrusted single-line text
+/// (titles, labels, URLs, OSC payloads, filenames, diagnostics) before writing to a terminal.
+#[must_use]
+pub fn sanitize_terminal_text(input: &str) -> String {
+    sanitize_terminal_inner(input, false)
+}
+
+/// Strips ANSI CSI/OSC/DCS escape sequences and all C0/DEL/C1 terminal control characters
+/// while preserving intentional `'\n'` line breaks (normalizing `\r\n` to `\n`).
+#[must_use]
+pub fn sanitize_terminal_multiline(input: &str) -> String {
+    sanitize_terminal_inner(input, true)
+}
+
+fn sanitize_terminal_inner(input: &str, preserve_newlines: bool) -> String {
+    // Fast path: pure printable ASCII / safe UTF-8 with no C0/DEL/C1 bytes.
+    if !input.chars().any(|c| {
+        let cp = c as u32;
+        (cp < 0x20 && !(preserve_newlines && c == '\n')) || cp == 0x7F || (0x80..=0x9F).contains(&cp)
+    }) {
+        return input.to_owned();
     }
+
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        let cp = ch as u32;
+
+        // 7-bit ESC sequences (`\x1b[...` CSI, `\x1b]...` OSC, `\x1bP`/`X`/`^`/`_` strings, 2-byte ESC).
+        if ch == '\x1b' {
+            i += 1;
+            if i >= chars.len() {
+                break;
+            }
+            match chars[i] {
+                '[' => {
+                    // CSI sequence ends at final byte 0x40..=0x7E.
+                    i += 1;
+                    while i < chars.len() {
+                        let b = chars[i] as u32;
+                        i += 1;
+                        if (0x40..=0x7E).contains(&b) {
+                            break;
+                        }
+                    }
+                }
+                ']' | 'P' | 'X' | '^' | '_' => {
+                    // OSC / DCS / SOS / PM / APC ends at BEL (`\x07`), C1 ST (`\u{009C}`), or 7-bit ST (`\x1b\\`).
+                    i += 1;
+                    while i < chars.len() {
+                        if chars[i] == '\x07' || chars[i] == '\u{009C}' {
+                            i += 1;
+                            break;
+                        }
+                        if chars[i] == '\x1b' && i + 1 < chars.len() && chars[i + 1] == '\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    // Two-byte escape sequence (`ESC <char>`).
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // 8-bit C1 CSI (`\u{009B}`)
+        if ch == '\u{009B}' {
+            i += 1;
+            while i < chars.len() {
+                let b = chars[i] as u32;
+                i += 1;
+                if (0x40..=0x7E).contains(&b) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // 8-bit C1 OSC / DCS / SOS / PM / APC (`\u{009D}`, `\u{0090}`, `\u{0098}`, `\u{009E}`, `\u{009F}`)
+        if matches!(ch, '\u{009D}' | '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}') {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\x07' || chars[i] == '\u{009C}' {
+                    i += 1;
+                    break;
+                }
+                if chars[i] == '\x1b' && i + 1 < chars.len() && chars[i + 1] == '\\' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // Preserve intentional `\n` in multiline mode (strip `\r`).
+        if preserve_newlines && ch == '\n' {
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+
+        // Strip all remaining C0 (0x00..=0x1F), DEL (0x7F), and C1 (0x80..=0x9F) control characters.
+        if cp < 0x20 || cp == 0x7F || (0x80..=0x9F).contains(&cp) {
+            i += 1;
+            continue;
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    out
 }
 
 /// Native device/terminal capability callable from VML/JS via `crane_mock_host_invoke_capability`.
 pub trait FyreCapability: Send + Sync {
-    /// Stable capability identifier (e.g., `"clipboard"`, `"haptics"`, `"notifications"`, `"fyre.filePicker"`).
+    /// Stable canonical `fyre.*` capability identifier (e.g., `"fyre.clipboard"`, `"fyre.filePicker"`).
     fn id(&self) -> &str;
 
     /// Optional list of supported method names for introspection.
@@ -83,14 +220,18 @@ impl FyreCapabilityRegistry {
         Self::default()
     }
 
-    /// Creates a registry pre-populated with all 4 built-in TUI capabilities.
+    /// Creates a registry pre-populated with all 7 canonical `fyre.*` TUI capabilities
+    /// matching `fyre-tck/fixtures/capabilities/schemas.json`.
     #[must_use]
     pub fn with_tui_defaults() -> Self {
         let reg = Self::new();
         reg.register(Arc::new(Osc52ClipboardCapability::new()));
-        reg.register(Arc::new(BellHapticsCapability::new()));
-        reg.register(Arc::new(OscNotificationCapability::new()));
         reg.register(Arc::new(TuiFilePickerCapability::new()));
+        reg.register(Arc::new(TuiShareCapability::new()));
+        reg.register(Arc::new(BellHapticsCapability::new()));
+        reg.register(Arc::new(UnavailableGeolocationCapability));
+        reg.register(Arc::new(UnavailableMotionCapability));
+        reg.register(Arc::new(OscNotificationCapability::new()));
         reg
     }
 
@@ -103,25 +244,22 @@ impl FyreCapabilityRegistry {
         id
     }
 
-    /// Unregisters a capability by ID, returning `true` if it was present.
+    /// Unregisters a capability by exact ID, returning `true` if it was present.
     pub fn unregister(&self, capability_id: &str) -> bool {
-        let canonical = canonical_capability_id(capability_id);
         self.providers
             .write()
-            .map(|mut g| g.remove(capability_id).or_else(|| g.remove(canonical)).is_some())
+            .map(|mut g| g.remove(capability_id).is_some())
             .unwrap_or(false)
     }
 
-    /// Returns a cloned handle to the capability registered under `capability_id`
-    /// (resolving aliases like `"file_picker"` -> `"fyre.filePicker"`).
+    /// Returns a cloned handle to the capability registered under exact `capability_id`.
+    /// Forbidden non-canonical aliases (e.g., `"clipboard"`, `"file_picker"`) are NEVER resolved.
     #[must_use]
     pub fn get(&self, capability_id: &str) -> Option<Arc<dyn FyreCapability>> {
-        let canonical = canonical_capability_id(capability_id);
-        self.providers.read().ok().and_then(|g| {
-            g.get(capability_id)
-                .or_else(|| g.get(canonical))
-                .cloned()
-        })
+        self.providers
+            .read()
+            .ok()
+            .and_then(|g| g.get(capability_id).cloned())
     }
 
     /// Returns all registered capability IDs in deterministic sorted order.
@@ -179,7 +317,10 @@ impl FyreCapabilityRegistry {
     }
 
     /// Mutates the currently open [`TuiFilePickerModal`] in-place (for keyboard/mouse routing).
-    pub fn with_file_picker_modal_mut<R>(&self, f: impl FnOnce(&mut TuiFilePickerModal) -> R) -> Option<R> {
+    pub fn with_file_picker_modal_mut<R>(
+        &self,
+        f: impl FnOnce(&mut TuiFilePickerModal) -> R,
+    ) -> Option<R> {
         let cap = {
             let guard = self.providers.read().ok()?;
             guard
@@ -198,7 +339,7 @@ impl FyreCapabilityRegistry {
         out
     }
 
-    /// Dispatches an invocation to the registered capability provider.
+    /// Dispatches an invocation to the registered capability provider by exact canonical ID.
     pub fn invoke(
         &self,
         capability_id: &str,
@@ -207,13 +348,22 @@ impl FyreCapabilityRegistry {
     ) -> Result<String, String> {
         let provider = self
             .get(capability_id)
-            .ok_or_else(|| format!("Capability '{capability_id}' is not registered"))?;
+            .ok_or_else(|| json_error("not_registered", &format!("Capability '{capability_id}' is not registered")))?;
         provider.invoke(method, payload_json)
     }
 }
 
+fn json_error(code: &str, message: &str) -> String {
+    let mut out = String::from("{\"error\":");
+    write_json_string(&mut out, code);
+    out.push_str(",\"message\":");
+    write_json_string(&mut out, message);
+    out.push('}');
+    out
+}
+
 // ============================================================================
-// 1. OSC-52 Clipboard Capability ("clipboard")
+// 1. OSC-52 Clipboard Capability ("fyre.clipboard")
 // ============================================================================
 
 /// Encodes `text` as a standard OSC-52 clipboard escape sequence (`\x1b]52;c;<base64>\x07`).
@@ -251,9 +401,10 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// Terminal clipboard capability using OSC-52 escape sequences plus an in-memory buffer.
+/// Terminal clipboard capability (`fyre.clipboard`) using OSC-52 escape sequences plus an
+/// in-memory buffer.
 pub struct Osc52ClipboardCapability {
-    buffer: Mutex<String>,
+    buffer: Mutex<Option<String>>,
     last_sequence: Mutex<Option<String>>,
     emit_to_stdout: AtomicBool,
 }
@@ -269,7 +420,7 @@ impl Osc52ClipboardCapability {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            buffer: Mutex::new(String::new()),
+            buffer: Mutex::new(None),
             last_sequence: Mutex::new(None),
             emit_to_stdout: AtomicBool::new(false),
         }
@@ -286,25 +437,34 @@ impl Osc52ClipboardCapability {
     /// Writes `text` to the in-memory clipboard buffer and returns the generated OSC-52 sequence.
     pub fn write_text(&self, text: &str) -> String {
         if let Ok(mut buf) = self.buffer.lock() {
-            buf.clear();
-            buf.push_str(text);
+            *buf = Some(text.to_owned());
         }
         let seq = encode_osc52_sequence(text);
         if let Ok(mut last) = self.last_sequence.lock() {
             *last = Some(seq.clone());
         }
         if self.emit_to_stdout.load(Ordering::Relaxed) {
-            let mut stdout = io::stdout();
+            let mut stdout = io::stdout().lock();
             let _ = stdout.write_all(seq.as_bytes());
             let _ = stdout.flush();
         }
         seq
     }
 
-    /// Reads the current in-memory clipboard buffer.
+    /// Reads the current in-memory clipboard buffer (empty string if never written).
     #[must_use]
     pub fn read_text(&self) -> String {
-        self.buffer.lock().map(|g| g.clone()).unwrap_or_default()
+        self.buffer
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Reads the optional clipboard contents (`None` before first write).
+    #[must_use]
+    pub fn read_text_opt(&self) -> Option<String> {
+        self.buffer.lock().ok().and_then(|g| g.clone())
     }
 
     /// Returns the most recently generated OSC-52 escape sequence, if any.
@@ -316,28 +476,25 @@ impl Osc52ClipboardCapability {
 
 impl FyreCapability for Osc52ClipboardCapability {
     fn id(&self) -> &str {
-        "clipboard"
+        CLIPBOARD_CAPABILITY_ID
     }
 
     fn supported_methods(&self) -> &[&str] {
-        &["writeText", "readText", "write", "read"]
+        &["read", "write"]
     }
 
     fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String> {
         match method {
-            "writeText" | "write" => {
-                let text = if payload_json.trim().is_empty() {
-                    String::new()
-                } else {
-                    let parsed = JsonValue::parse(payload_json)?;
-                    parsed
-                        .get("text")
-                        .and_then(JsonValue::as_str)
-                        .or_else(|| parsed.as_str())
-                        .unwrap_or("")
-                        .to_owned()
+            "write" => {
+                let parsed = JsonValue::parse(payload_json)
+                    .map_err(|e| json_error("invalid_payload", &format!("Invalid JSON payload: {e}")))?;
+                let Some(text) = parsed.get("text").and_then(JsonValue::as_str) else {
+                    return Err(json_error(
+                        "invalid_arguments",
+                        "fyre.clipboard.write requires a string 'text' property",
+                    ));
                 };
-                let seq = self.write_text(&text);
+                let seq = self.write_text(text);
                 let mut out = String::from("{\"ok\":true,\"bytes\":");
                 out.push_str(&text.len().to_string());
                 out.push_str(",\"sequence\":");
@@ -345,14 +502,19 @@ impl FyreCapability for Osc52ClipboardCapability {
                 out.push('}');
                 Ok(out)
             }
-            "readText" | "read" => {
-                let text = self.read_text();
-                let mut out = String::from("{\"text\":");
-                write_json_string(&mut out, &text);
-                out.push('}');
-                Ok(out)
-            }
-            other => Err(format!("Unsupported clipboard method '{other}'")),
+            "read" => match self.read_text_opt() {
+                Some(text) => {
+                    let mut out = String::from("{\"text\":");
+                    write_json_string(&mut out, &text);
+                    out.push('}');
+                    Ok(out)
+                }
+                None => Ok("{\"text\":null}".to_owned()),
+            },
+            other => Err(json_error(
+                "unsupported_method",
+                &format!("Unsupported fyre.clipboard method '{other}'"),
+            )),
         }
     }
 
@@ -362,10 +524,21 @@ impl FyreCapability for Osc52ClipboardCapability {
 }
 
 // ============================================================================
-// 2. Terminal BEL / Visual Flash Haptics Capability ("haptics")
+// 2. Terminal BEL / Visual Flash Haptics Capability ("fyre.haptics")
 // ============================================================================
 
-/// Terminal haptics fallback emitting ASCII BEL (`\x07`) and toggling a visual flash flag.
+const ALLOWED_HAPTIC_STYLES: &[&str] = &[
+    "light",
+    "medium",
+    "heavy",
+    "selection",
+    "success",
+    "warning",
+    "error",
+];
+
+/// Terminal haptics capability (`fyre.haptics`) emitting ASCII BEL (`\x07`) and toggling a
+/// visual status-bar flash flag.
 pub struct BellHapticsCapability {
     visual_flash: AtomicBool,
     bell_count: AtomicUsize,
@@ -402,7 +575,7 @@ impl BellHapticsCapability {
         self.visual_flash.store(true, Ordering::SeqCst);
         self.bell_count.fetch_add(1, Ordering::SeqCst);
         if self.emit_to_stdout.load(Ordering::Relaxed) {
-            let mut stdout = io::stdout();
+            let mut stdout = io::stdout().lock();
             let _ = stdout.write_all(b"\x07");
             let _ = stdout.flush();
         }
@@ -428,23 +601,39 @@ impl BellHapticsCapability {
 
 impl FyreCapability for BellHapticsCapability {
     fn id(&self) -> &str {
-        "haptics"
+        HAPTICS_CAPABILITY_ID
     }
 
     fn supported_methods(&self) -> &[&str] {
-        &["impact", "notification", "selection", "bell"]
+        &["trigger"]
     }
 
-    fn invoke(&self, method: &str, _payload_json: &str) -> Result<String, String> {
-        match method {
-            "impact" | "notification" | "selection" | "bell" => {
-                self.trigger();
-                Ok(format!(
-                    "{{\"ok\":true,\"method\":\"{method}\",\"bell\":\"\\u0007\",\"visualFlash\":true}}"
-                ))
-            }
-            other => Err(format!("Unsupported haptics method '{other}'")),
+    fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String> {
+        if method != "trigger" {
+            return Err(json_error(
+                "unsupported_method",
+                &format!("Unsupported fyre.haptics method '{method}' (expected 'trigger')"),
+            ));
         }
+        let parsed = JsonValue::parse(payload_json)
+            .map_err(|e| json_error("invalid_payload", &format!("Invalid JSON payload: {e}")))?;
+        let Some(style) = parsed.get("style").and_then(JsonValue::as_str) else {
+            return Err(json_error(
+                "invalid_arguments",
+                "fyre.haptics.trigger requires a string 'style' property",
+            ));
+        };
+        if !ALLOWED_HAPTIC_STYLES.contains(&style) {
+            return Err(json_error(
+                "invalid_arguments",
+                &format!("Invalid fyre.haptics style '{style}'"),
+            ));
+        }
+        self.trigger();
+        let mut out = String::from("{\"ok\":true,\"style\":");
+        write_json_string(&mut out, style);
+        out.push_str(",\"visualFlash\":true}");
+        Ok(out)
     }
 
     fn set_stdout_emission(&self, enabled: bool) {
@@ -457,7 +646,154 @@ impl FyreCapability for BellHapticsCapability {
 }
 
 // ============================================================================
-// 3. OSC-9 / OSC-777 / OSC-99 Terminal Notifications Capability ("notifications")
+// 3. Terminal Share Capability ("fyre.share")
+// ============================================================================
+
+/// Recorded share payload captured by [`TuiShareCapability`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiShareRecord {
+    pub title: Option<String>,
+    pub text: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Terminal share capability (`fyre.share`) strictly enforcing `http`/`https` URL allowlist
+/// via [`fyre_bridge::sanitize_url`] (blocking `file://`, `javascript:`, `vbscript:`, `intent:`,
+/// `content:`, `data:`, CRLF, userinfo, and dot-segment traversal).
+pub struct TuiShareCapability {
+    history: Mutex<Vec<TuiShareRecord>>,
+}
+
+impl Default for TuiShareCapability {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TuiShareCapability {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { history: Mutex::new(Vec::new()) }
+    }
+
+    #[must_use]
+    pub fn history(&self) -> Vec<TuiShareRecord> {
+        self.history.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl FyreCapability for TuiShareCapability {
+    fn id(&self) -> &str {
+        SHARE_CAPABILITY_ID
+    }
+
+    fn supported_methods(&self) -> &[&str] {
+        &["share"]
+    }
+
+    fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String> {
+        if method != "share" {
+            return Err(json_error(
+                "unsupported_method",
+                &format!("Unsupported fyre.share method '{method}' (expected 'share')"),
+            ));
+        }
+        let parsed = if payload_json.trim().is_empty() {
+            JsonValue::Object(BTreeMap::new())
+        } else {
+            JsonValue::parse(payload_json)
+                .map_err(|e| json_error("invalid_payload", &format!("Invalid JSON payload: {e}")))?
+        };
+        let title = match parsed.get("title") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => Some(sanitize_terminal_text(s)),
+            Some(_) => {
+                return Err(json_error("invalid_arguments", "fyre.share 'title' must be a string"));
+            }
+        };
+        let text = match parsed.get("text") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => Some(sanitize_terminal_multiline(s)),
+            Some(_) => {
+                return Err(json_error("invalid_arguments", "fyre.share 'text' must be a string"));
+            }
+        };
+        let url = match parsed.get("url") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(raw_url)) => {
+                let sanitized = sanitize_url(raw_url, UrlContext::Share).map_err(|err| {
+                    json_error("unsafe_url", &format!("Rejected unsafe share URL: {err}"))
+                })?;
+                Some(sanitized)
+            }
+            Some(_) => {
+                return Err(json_error("invalid_arguments", "fyre.share 'url' must be a string"));
+            }
+        };
+
+        if let Ok(mut hist) = self.history.lock() {
+            hist.push(TuiShareRecord { title, text, url });
+        }
+        Ok("{\"shared\":true,\"cancelled\":false}".to_owned())
+    }
+}
+
+// ============================================================================
+// 4. Honest Unavailable Terminal Sensors ("fyre.geolocation" & "fyre.motion")
+// ============================================================================
+
+/// Honest terminal geolocation capability (`fyre.geolocation`) reporting `{"error":"unavailable"}`
+/// (NEVER returning hardcoded fake coordinates).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableGeolocationCapability;
+
+impl FyreCapability for UnavailableGeolocationCapability {
+    fn id(&self) -> &str {
+        GEOLOCATION_CAPABILITY_ID
+    }
+
+    fn supported_methods(&self) -> &[&str] {
+        &["getCurrentPosition"]
+    }
+
+    fn invoke(&self, method: &str, _payload_json: &str) -> Result<String, String> {
+        if method != "getCurrentPosition" {
+            return Err(json_error(
+                "unsupported_method",
+                &format!("Unsupported fyre.geolocation method '{method}'"),
+            ));
+        }
+        Ok("{\"error\":\"unavailable\"}".to_owned())
+    }
+}
+
+/// Honest terminal motion capability (`fyre.motion`) reporting `{"error":"unavailable"}`
+/// when no IMU sensor hardware is present.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableMotionCapability;
+
+impl FyreCapability for UnavailableMotionCapability {
+    fn id(&self) -> &str {
+        MOTION_CAPABILITY_ID
+    }
+
+    fn supported_methods(&self) -> &[&str] {
+        &["requestCurrentMotion"]
+    }
+
+    fn invoke(&self, method: &str, _payload_json: &str) -> Result<String, String> {
+        if method != "requestCurrentMotion" {
+            return Err(json_error(
+                "unsupported_method",
+                &format!("Unsupported fyre.motion method '{method}'"),
+            ));
+        }
+        Ok("{\"error\":\"unavailable\"}".to_owned())
+    }
+}
+
+// ============================================================================
+// 5. OSC-9 / OSC-777 / OSC-99 Terminal Notifications ("fyre.notifications")
 // ============================================================================
 
 /// Terminal notification protocol family.
@@ -487,21 +823,23 @@ impl OscNotificationProtocol {
 /// Recorded terminal notification event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OscNotificationRecord {
+    pub id: Option<String>,
     pub protocol: OscNotificationProtocol,
     pub title: String,
     pub body: String,
     pub sequence: String,
 }
 
-/// Formats an OSC-9 / OSC-777 / OSC-99 terminal notification escape sequence.
+/// Formats an OSC-9 / OSC-777 / OSC-99 terminal notification escape sequence after stripping
+/// ALL C0/DEL/C1/ANSI/OSC/CSI control sequences and semicolon delimiters.
 #[must_use]
 pub fn format_osc_notification(
     protocol: OscNotificationProtocol,
     title: &str,
     body: &str,
 ) -> String {
-    let clean_title = title.replace(['\x07', '\x1b', ';'], " ");
-    let clean_body = body.replace(['\x07', '\x1b'], " ");
+    let clean_title = sanitize_terminal_text(title).replace(';', " ");
+    let clean_body = sanitize_terminal_text(body);
     match protocol {
         OscNotificationProtocol::Osc9 => {
             if clean_title.is_empty() {
@@ -517,12 +855,14 @@ pub fn format_osc_notification(
             format!("\x1b]777;notify;{clean_title};{safe_body}\x07")
         }
         OscNotificationProtocol::Osc99 => {
-            format!("\x1b]99;i=1:d=0:p=title;{clean_title}\x1b\\\x1b]99;i=1:d=1:p=body;{clean_body}\x1b\\")
+            let safe_body = clean_body.replace(';', " ");
+            format!("\x1b]99;i=1:d=0:p=title;{clean_title}\x1b\\\x1b]99;i=1:d=1:p=body;{safe_body}\x1b\\")
         }
     }
 }
 
-/// Terminal desktop notification capability emitting OSC-9 / OSC-777 / OSC-99 sequences.
+/// Terminal desktop notification capability (`fyre.notifications`) emitting sanitized
+/// OSC-9 / OSC-777 / OSC-99 sequences (zero OS permissions required per SPEC §8.2 TUI exception).
 pub struct OscNotificationCapability {
     default_protocol: OscNotificationProtocol,
     emit_to_stdout: AtomicBool,
@@ -550,24 +890,37 @@ impl OscNotificationCapability {
         }
     }
 
-    /// Emits and records a notification.
+    /// Emits and records a sanitized notification.
     pub fn notify(
         &self,
         protocol: Option<OscNotificationProtocol>,
         title: &str,
         body: &str,
     ) -> OscNotificationRecord {
+        self.post_notification(None, protocol, title, body)
+    }
+
+    fn post_notification(
+        &self,
+        id: Option<String>,
+        protocol: Option<OscNotificationProtocol>,
+        title: &str,
+        body: &str,
+    ) -> OscNotificationRecord {
         let proto = protocol.unwrap_or(self.default_protocol);
-        let sequence = format_osc_notification(proto, title, body);
+        let safe_title = sanitize_terminal_text(title);
+        let safe_body = sanitize_terminal_text(body);
+        let sequence = format_osc_notification(proto, &safe_title, &safe_body);
         if self.emit_to_stdout.load(Ordering::Relaxed) {
-            let mut stdout = io::stdout();
+            let mut stdout = io::stdout().lock();
             let _ = stdout.write_all(sequence.as_bytes());
             let _ = stdout.flush();
         }
         let rec = OscNotificationRecord {
+            id,
             protocol: proto,
-            title: title.to_owned(),
-            body: body.to_owned(),
+            title: safe_title,
+            body: safe_body,
             sequence,
         };
         if let Ok(mut hist) = self.history.lock() {
@@ -585,38 +938,52 @@ impl OscNotificationCapability {
 
 impl FyreCapability for OscNotificationCapability {
     fn id(&self) -> &str {
-        "notifications"
+        NOTIFICATIONS_CAPABILITY_ID
     }
 
     fn supported_methods(&self) -> &[&str] {
-        &["notify", "show", "send"]
+        &["requestPermission", "post"]
     }
 
     fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String> {
         match method {
-            "notify" | "show" | "send" => {
-                let parsed = if payload_json.trim().is_empty() {
-                    JsonValue::Object(BTreeMap::new())
-                } else {
-                    JsonValue::parse(payload_json)?
+            "requestPermission" => Ok("{\"status\":\"granted\"}".to_owned()),
+            "post" => {
+                let parsed = JsonValue::parse(payload_json)
+                    .map_err(|e| json_error("invalid_payload", &format!("Invalid JSON payload: {e}")))?;
+                let Some(title) = parsed.get("title").and_then(JsonValue::as_str) else {
+                    return Err(json_error(
+                        "invalid_arguments",
+                        "fyre.notifications.post requires a string 'title' property",
+                    ));
                 };
-                let title = parsed.get("title").and_then(JsonValue::as_str).unwrap_or("Fyre");
                 let body = parsed
                     .get("body")
-                    .or_else(|| parsed.get("message"))
                     .and_then(JsonValue::as_str)
                     .unwrap_or("");
+                let id = parsed
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .map(sanitize_terminal_text);
                 let proto = parsed
                     .get("protocol")
                     .and_then(JsonValue::as_str)
                     .and_then(OscNotificationProtocol::parse);
-                let rec = self.notify(proto, title, body);
-                let mut out = String::from("{\"ok\":true,\"sequence\":");
+                let rec = self.post_notification(id.clone(), proto, title, body);
+                let mut out = String::from("{\"delivered\":true");
+                if let Some(ref notif_id) = id {
+                    out.push_str(",\"id\":");
+                    write_json_string(&mut out, notif_id);
+                }
+                out.push_str(",\"sequence\":");
                 write_json_string(&mut out, &rec.sequence);
                 out.push('}');
                 Ok(out)
             }
-            other => Err(format!("Unsupported notifications method '{other}'")),
+            other => Err(json_error(
+                "unsupported_method",
+                &format!("Unsupported fyre.notifications method '{other}'"),
+            )),
         }
     }
 
@@ -626,7 +993,7 @@ impl FyreCapability for OscNotificationCapability {
 }
 
 // ============================================================================
-// 4. Interactive TUI File Picker Capability ("file_picker")
+// 6. Interactive User-Initiated TUI File Picker ("fyre.filePicker")
 // ============================================================================
 
 /// Entry displayed in [`TuiFilePickerModal`].
@@ -740,7 +1107,7 @@ impl TuiFilePickerModal {
         self.chosen_path = None;
     }
 
-    /// Renders the file browser modal centered inside `viewport`.
+    /// Renders the file browser modal centered inside `viewport` (with terminal control escapes stripped).
     pub fn render(&self, viewport: Rect, buf: &mut Buffer, unicode: bool) {
         if !self.open || viewport.width < 12 || viewport.height < 5 {
             return;
@@ -758,7 +1125,8 @@ impl TuiFilePickerModal {
             h,
         );
         Clear.render(rect, buf);
-        let title = format!(" File Picker: {} ", self.current_dir.display());
+        let safe_dir = sanitize_terminal_text(&self.current_dir.display().to_string());
+        let title = format!(" File Picker: {safe_dir} ");
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(if unicode { BorderType::Rounded } else { BorderType::Plain })
@@ -803,7 +1171,8 @@ impl TuiFilePickerModal {
                 } else {
                     Style::default().fg(Color::White)
                 };
-                Line::from(Span::styled(format!("{glyph}{}", e.name), style))
+                let safe_name = sanitize_terminal_text(&e.name);
+                Line::from(Span::styled(format!("{glyph}{safe_name}"), style))
             })
             .collect();
         Paragraph::new(lines).render(chunks[0], buf);
@@ -817,8 +1186,9 @@ impl TuiFilePickerModal {
 
 type MockPickerFn = Arc<dyn Fn(&Path, Option<&str>) -> Option<PathBuf> + Send + Sync>;
 
-/// Terminal file picker capability supporting an interactive [`TuiFilePickerModal`] and an
-/// injectable test picker callback.
+/// User-initiated terminal file picker capability (`fyre.filePicker`) supporting ONLY `"pick"`.
+/// Unconfined directory listing methods (`"list"`, `"listDirectory"`, `"readdir"`, `"scan"`)
+/// are unconditionally rejected with structured JSON errors per `SPEC.md` §8.2.
 pub struct TuiFilePickerCapability {
     root_dir: Mutex<PathBuf>,
     modal: Mutex<Option<TuiFilePickerModal>>,
@@ -850,7 +1220,7 @@ impl TuiFilePickerCapability {
         cap
     }
 
-    /// Sets the default starting directory for interactive file browsing.
+    /// Sets the trusted starting directory for interactive user file browsing.
     pub fn set_root_dir(&self, dir: impl Into<PathBuf>) {
         if let Ok(mut guard) = self.root_dir.lock() {
             *guard = dir.into();
@@ -875,7 +1245,7 @@ impl FyreCapability for TuiFilePickerCapability {
     }
 
     fn supported_methods(&self) -> &[&str] {
-        &["pick", "open", "list"]
+        &["pick"]
     }
 
     fn active_file_picker_modal(&self) -> Option<TuiFilePickerModal> {
@@ -893,64 +1263,66 @@ impl FyreCapability for TuiFilePickerCapability {
     }
 
     fn invoke(&self, method: &str, payload_json: &str) -> Result<String, String> {
+        if method != "pick" {
+            return Err(json_error(
+                "forbidden_method",
+                &format!(
+                    "Method '{method}' is forbidden on fyre.filePicker; only user-initiated 'pick' is allowed"
+                ),
+            ));
+        }
         let parsed = if payload_json.trim().is_empty() {
             JsonValue::Object(BTreeMap::new())
         } else {
-            JsonValue::parse(payload_json)?
+            JsonValue::parse(payload_json)
+                .map_err(|e| json_error("invalid_payload", &format!("Invalid JSON payload: {e}")))?
         };
-        let dir = parsed
-            .get("dir")
-            .and_then(JsonValue::as_str)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                self.root_dir
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_else(|_| PathBuf::from("."))
-            });
-        let ext = parsed.get("extension").and_then(JsonValue::as_str).map(str::to_owned);
+        // Security: always start from host-configured `root_dir`, never arbitrary untrusted paths.
+        let dir = self
+            .root_dir
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| PathBuf::from("."));
 
-        match method {
-            "pick" | "open" => {
-                if let Some(ref picker) = self.mock_picker {
-                    return match picker(&dir, ext.as_deref()) {
-                        Some(path) => {
-                            let mut out = String::from("{\"cancelled\":false,\"path\":");
-                            write_json_string(&mut out, &path.to_string_lossy());
-                            out.push('}');
-                            Ok(out)
-                        }
-                        None => Ok("{\"cancelled\":true,\"path\":null}".to_owned()),
-                    };
+        // Extract optional extension filter from `accept: [".vml", ...]` (canonical schema).
+        let ext = parsed
+            .get("accept")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.iter().find_map(JsonValue::as_str))
+            .map(|token| token.trim().trim_start_matches('.').to_owned())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+
+        if let Some(ref picker) = self.mock_picker {
+            return match picker(&dir, ext.as_deref()) {
+                Some(path) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    let uri = format!("file://{}", path.to_string_lossy());
+                    let mut file_obj = BTreeMap::new();
+                    file_obj.insert("name".to_owned(), JsonValue::String(name));
+                    file_obj.insert("uri".to_owned(), JsonValue::String(uri));
+                    if let Ok(meta) = fs::metadata(&path) {
+                        #[allow(clippy::cast_precision_loss)]
+                        file_obj.insert("size".to_owned(), JsonValue::Number(meta.len() as f64));
+                    }
+                    let mut resp = BTreeMap::new();
+                    resp.insert(
+                        "files".to_owned(),
+                        JsonValue::Array(vec![JsonValue::Object(file_obj)]),
+                    );
+                    resp.insert("cancelled".to_owned(), JsonValue::Bool(false));
+                    Ok(JsonValue::Object(resp).to_json_string())
                 }
-                let modal = TuiFilePickerModal::open_dir(dir, ext);
-                let count = modal.entries.len();
-                if let Ok(mut guard) = self.modal.lock() {
-                    *guard = Some(modal);
-                }
-                Ok(format!("{{\"modalOpen\":true,\"entries\":{count}}}"))
-            }
-            "list" => {
-                let modal = TuiFilePickerModal::open_dir(dir, ext);
-                let items: Vec<JsonValue> = modal
-                    .entries
-                    .iter()
-                    .map(|e| {
-                        let mut m = BTreeMap::new();
-                        m.insert("name".to_owned(), JsonValue::String(e.name.clone()));
-                        m.insert(
-                            "path".to_owned(),
-                            JsonValue::String(e.path.to_string_lossy().into_owned()),
-                        );
-                        m.insert("isDir".to_owned(), JsonValue::Bool(e.is_dir));
-                        JsonValue::Object(m)
-                    })
-                    .collect();
-                let mut root = BTreeMap::new();
-                root.insert("entries".to_owned(), JsonValue::Array(items));
-                Ok(JsonValue::Object(root).to_json_string())
-            }
-            other => Err(format!("Unsupported file_picker method '{other}'")),
+                None => Ok("{\"files\":[],\"cancelled\":true}".to_owned()),
+            };
         }
+
+        let modal = TuiFilePickerModal::open_dir(dir, ext);
+        if let Ok(mut guard) = self.modal.lock() {
+            *guard = Some(modal);
+        }
+        Ok("{\"files\":[],\"cancelled\":false,\"modalOpen\":true}".to_owned())
     }
 }

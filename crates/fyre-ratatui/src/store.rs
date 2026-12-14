@@ -1,12 +1,15 @@
-//! O(1) reactive DOM store applying all 13 atomic [`RenderOp`] mutations, sequence-gap
-//! validation (`FYRE-BRIDGE-001`), WAI-ARIA attribute parsing, optimistic `$binding` updates,
-//! and memory-pressure shrinking.
+//! Hardened transactional O(1) reactive DOM store backed by [`fyre_bridge::NodeStore`],
+//! enforcing `SPEC.md` §4.4 commit sequencing (`u64::MAX -> 1` wraparound, zero-sequence
+//! rejection, duplicate suppression, gap detection), atomic batch rollback, ancestor cycle &
+//! live-ID collision rejection, WAI-ARIA parsing, strict unidirectional control state, and
+//! memory-pressure shrinking.
 
 use std::collections::{BTreeMap, HashMap};
 
 use fyre_bridge::{
-    FyreControlState, FyreDiagnostic, FyreInteractionStates, FyreNodeId, FyreNodeKind,
-    FyreScrollAnchor, FyreSubtreeNode, JsonValue, RenderCommit, RenderOp, diag_codes, vml_parser,
+    CommitDelta, CommitOutcome, FyreControlState, FyreDiagnostic, FyreInteractionStates, FyreNode,
+    FyreNodeId, FyreNodeKind, FyreScrollAnchor, FyreSubtreeNode, JsonValue, NodeStore,
+    RenderCommit, ScrollCommand, vml_parser,
 };
 
 /// Parsed WAI-ARIA metadata for a [`StoredNode`].
@@ -26,7 +29,8 @@ pub struct FyreAriaAttributes {
     pub value_text: Option<String>,
 }
 
-/// Pending scroll command issued via [`RenderOp::ScrollTo`] or [`RenderOp::ScrollIntoView`].
+/// Pending scroll command issued via [`fyre_bridge::RenderOp::ScrollTo`] or
+/// [`fyre_bridge::RenderOp::ScrollIntoView`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum FyrePendingScroll {
     ScrollTo { node_id: FyreNodeId, x: f64, y: f64, animated: bool },
@@ -44,7 +48,7 @@ pub struct StoredNode {
     pub tag: String,
     /// Text content (for `Text` nodes, or direct text override on elements).
     pub text: String,
-    /// Case-preserved XML attributes.
+    /// Case-preserved XML attributes (strictly server-owned — NEVER mutated locally by controls).
     pub attributes: BTreeMap<String, String>,
     /// Ordered child node IDs.
     pub children: Vec<FyreNodeId>,
@@ -58,9 +62,32 @@ pub struct StoredNode {
     pub control_state: Option<FyreControlState>,
     /// Active interaction/pseudo-class states (`:focus`, `:disabled`, `:checked`, `:hover`, etc.).
     pub interaction_states: FyreInteractionStates,
+    /// Latest server-acknowledged `edit_revision` for unidirectional control reconciliation.
+    pub acknowledged_edit_revision: u64,
 }
 
 impl StoredNode {
+    fn from_fyre_node(src: &FyreNode) -> Self {
+        let mut node = Self {
+            id: src.id,
+            kind: src.kind,
+            tag: src.tag.clone(),
+            text: src.text.clone(),
+            attributes: src.attributes.clone(),
+            children: src.child_ids.clone(),
+            parent: src.parent_id,
+            inline_style: src.inline_style.clone(),
+            resolved_styles: src.resolved_styles.clone(),
+            control_state: src.control_state.clone(),
+            interaction_states: src.interaction_states,
+            acknowledged_edit_revision: src.acknowledged_edit_revision,
+        };
+        if let Some(FyreControlState::Checked(b)) = node.control_state {
+            node.interaction_states.set(FyreInteractionStates::CHECKED, b);
+        }
+        node
+    }
+
     /// Returns the value of attribute `name`, if present.
     #[must_use]
     pub fn attr(&self, name: &str) -> Option<&str> {
@@ -123,26 +150,16 @@ impl StoredNode {
     pub fn is_aria_hidden(&self) -> bool {
         self.attr("aria-hidden").is_some_and(vml_parser::parse_bool_attr)
     }
-
-    /// Returns the declared `$binding` / `bind-*` attribute value (e.g., `$value`, `bind-value`).
-    #[must_use]
-    pub fn binding_attr(&self, base_name: &str) -> Option<&str> {
-        let dollar_key = format!("${base_name}");
-        let bind_key = format!("bind-{base_name}");
-        self.attr(&dollar_key)
-            .or_else(|| self.attr(&bind_key))
-            .or_else(|| self.attr(base_name).filter(|v| v.starts_with('$')))
-    }
 }
 
-/// Flat O(1) DOM node store updated exclusively through atomic [`RenderCommit`] batches.
+/// Flat O(1) DOM node store backed by [`fyre_bridge::NodeStore`] and updated exclusively through
+/// atomic, sequence-validated [`RenderCommit`] batches.
 #[derive(Debug, Clone, Default)]
 pub struct FyreStore {
+    inner: NodeStore,
     root: Option<FyreNodeId>,
     nodes: HashMap<FyreNodeId, StoredNode>,
     style_table: Vec<String>,
-    revision: u64,
-    last_sequence: Option<u64>,
     needs_resync: bool,
     focused_node_from_commit: Option<Option<FyreNodeId>>,
     pending_scrolls: Vec<FyrePendingScroll>,
@@ -157,205 +174,176 @@ impl FyreStore {
         Self::default()
     }
 
-    /// Applies an atomic [`RenderCommit`] to this store, validating sequence continuity
-    /// (`FYRE-BRIDGE-001` on gaps/wraps) and executing all 13 [`RenderOp`]s.
-    pub fn apply_commit(&mut self, commit: &RenderCommit) {
-        let is_reset = commit
-            .ops
-            .iter()
-            .any(|op| matches!(op, RenderOp::ReplaceRoot { .. }));
+    /// Explicitly seeds `last_applied_sequence` (e.g., for `u64::MAX -> 1` wraparound tests
+    /// or snapshot hydration).
+    pub fn set_last_applied_sequence(&mut self, seq: u64) {
+        self.inner.set_last_applied_sequence(seq);
+    }
 
-        self.diagnostics.clone_from(&commit.diagnostics);
+    /// Returns the last accepted non-zero commit sequence (`0` before first commit).
+    #[must_use]
+    pub const fn last_applied_sequence(&self) -> u64 {
+        self.inner.last_applied_sequence()
+    }
 
-        // Sequence-gap / wrap detection (`FYRE-BRIDGE-001` -> `request_resync`).
-        if let Some(prev) = self.last_sequence
-            && !is_reset
-            && commit.revision != prev.wrapping_add(1)
-        {
-            self.needs_resync = true;
-            self.diagnostics.push(FyreDiagnostic::warning(
-                diag_codes::BRIDGE_SEQUENCE_GAP,
-                format!(
-                    "RenderCommit sequence gap/wrap detected on {}: expected {}, got {} (requesting resync).",
-                    commit.tab_id,
-                    prev.wrapping_add(1),
-                    commit.revision
-                ),
-            ));
-        } else if is_reset {
-            self.needs_resync = false;
+    /// Applies an atomic [`RenderCommit`] with strict sequence validation (`0` rejected,
+    /// `u64::MAX -> 1` wraparound accepted, duplicates ignored, gaps rejected without mutation)
+    /// and full atomic batch rollback on any failing op (live-ID collision, cycle, etc.).
+    pub fn apply_commit(&mut self, commit: &RenderCommit) -> CommitOutcome {
+        let outcome = self.inner.apply_commit(commit);
+        self.reconcile_outcome(commit, outcome)
+    }
+
+    /// Applies a host resync snapshot commit (`ResetDocument`) with any non-zero sequence,
+    /// recovering from a prior sequence gap (`needs_resync == true`).
+    pub fn apply_resync_commit(&mut self, commit: &RenderCommit) -> CommitOutcome {
+        let outcome = self.inner.apply_resync_commit(commit);
+        self.reconcile_outcome(commit, outcome)
+    }
+
+    fn reconcile_outcome(&mut self, commit: &RenderCommit, outcome: CommitOutcome) -> CommitOutcome {
+        match &outcome {
+            CommitOutcome::Applied(delta) => {
+                self.diagnostics.clone_from(&commit.diagnostics);
+                self.diagnostics.extend(delta.diagnostics.iter().cloned());
+                self.needs_resync = false;
+                if !commit.style_table.is_empty() {
+                    self.style_table.clone_from(&commit.style_table);
+                }
+                self.sync_from_delta(delta);
+            }
+            CommitOutcome::IgnoredDuplicate { .. } => {
+                // Idempotent no-op: do not touch tree, diagnostics, or last_applied_sequence.
+            }
+            CommitOutcome::Rejected { needs_resync, diagnostic, .. } => {
+                self.needs_resync = *needs_resync;
+                self.diagnostics.push(diagnostic.clone());
+            }
         }
+        outcome
+    }
 
-        self.last_sequence = Some(commit.revision);
-        self.revision = commit.revision;
-        if !commit.style_table.is_empty() {
-            self.style_table.clone_from(&commit.style_table);
-        }
-
-        for op in &commit.ops {
-            match op {
-                RenderOp::ReplaceRoot { root } => {
-                    self.nodes.clear();
-                    self.pending_scrolls.clear();
-                    self.insert_subtree(root, None);
-                    self.root = Some(root.id);
+    fn sync_from_delta(&mut self, delta: &CommitDelta) {
+        self.root = self.inner.root_id();
+        if delta.document_reset {
+            self.nodes.clear();
+            self.pending_scrolls.clear();
+            for &id in &delta.inserted_ids {
+                if let Some(n) = self.inner.get(id) {
+                    self.nodes.insert(id, StoredNode::from_fyre_node(n));
                 }
-                RenderOp::CreateNode { node } => {
-                    self.insert_subtree(node, None);
-                }
-                RenderOp::InsertChild { parent_id, child_id, index } => {
-                    self.insert_child(*parent_id, *child_id, *index);
-                }
-                RenderOp::RemoveNode { node_id } => {
-                    self.remove_subtree(*node_id);
-                }
-                RenderOp::SetAttribute { node_id, name, value } => {
-                    if let Some(node) = self.nodes.get_mut(node_id) {
-                        node.attributes.insert(name.clone(), value.clone());
-                        if name == "style" {
-                            node.inline_style = Some(value.clone());
-                        }
-                        sync_stored_node_state(node);
-                    }
-                }
-                RenderOp::RemoveAttribute { node_id, name } => {
-                    if let Some(node) = self.nodes.get_mut(node_id) {
-                        node.attributes.remove(name);
-                        if name == "style" {
-                            node.inline_style = None;
-                        }
-                        sync_stored_node_state(node);
-                    }
-                }
-                RenderOp::SetText { node_id, text } => {
-                    if let Some(node) = self.nodes.get_mut(node_id) {
-                        node.text.clone_from(text);
-                    }
-                }
-                RenderOp::SetControlState { node_id, state } => {
-                    if let Some(node) = self.nodes.get_mut(node_id) {
-                        node.control_state = Some(state.clone());
-                        match state {
-                            FyreControlState::Bool(b) => {
-                                node.interaction_states.set(FyreInteractionStates::CHECKED, *b);
-                            }
-                            FyreControlState::Text(s)
-                            | FyreControlState::TextWithSelection { value: s, .. } => {
-                                node.attributes.insert("value".to_owned(), s.clone());
-                            }
-                            FyreControlState::Number(n)
-                            | FyreControlState::NumberWithBounds { value: n, .. } => {
-                                node.attributes.insert("value".to_owned(), n.to_string());
-                            }
-                            FyreControlState::Selection(sel) => {
-                                node.attributes.insert("selected".to_owned(), sel.clone());
-                            }
-                        }
-                    }
-                }
-                RenderOp::SetFocus { node_id } => {
-                    for n in self.nodes.values_mut() {
-                        n.interaction_states.remove(FyreInteractionStates::FOCUS);
-                    }
-                    if let Some(target_id) = node_id
-                        && let Some(target) = self.nodes.get_mut(target_id)
+            }
+        } else {
+            for &id in &delta.removed_ids {
+                self.nodes.remove(&id);
+            }
+            for &id in &delta.inserted_ids {
+                if let Some(n) = self.inner.get(id) {
+                    let parent_id = n.parent_id;
+                    self.nodes.insert(id, StoredNode::from_fyre_node(n));
+                    if let Some(pid) = parent_id
+                        && let Some(p) = self.inner.get(pid)
                     {
-                        target.interaction_states.insert(FyreInteractionStates::FOCUS);
-                    }
-                    self.focused_node_from_commit = Some(*node_id);
-                }
-                RenderOp::SetInteractionStates { node_id, states } => {
-                    if let Some(node) = self.nodes.get_mut(node_id) {
-                        node.interaction_states = *states;
+                        self.nodes.insert(pid, StoredNode::from_fyre_node(p));
                     }
                 }
-                RenderOp::ScrollTo { node_id, x, y, animated } => {
+            }
+        }
+
+        // Refresh mutated nodes (and any parents whose children shrunk on RemoveNode).
+        for &id in &delta.mutated_ids {
+            if let Some(n) = self.inner.get(id) {
+                let mut stored = StoredNode::from_fyre_node(n);
+                // Keep locally active focus/hover flags synchronized when attribute mutations arrive.
+                if let Some(prev) = self.nodes.get(&id) {
+                    let had_focus = prev.interaction_states.contains(FyreInteractionStates::FOCUS);
+                    let had_hover = prev.interaction_states.contains(FyreInteractionStates::HOVER);
+                    let inferred = vml_parser::infer_interaction_states(
+                        &stored.attributes,
+                        stored.control_state.as_ref(),
+                    );
+                    stored.interaction_states.insert(inferred);
+                    if had_focus && !stored.attributes.contains_key("focused") {
+                        stored.interaction_states.insert(FyreInteractionStates::FOCUS);
+                    }
+                    if had_hover && !stored.attributes.contains_key("hover") {
+                        stored.interaction_states.insert(FyreInteractionStates::HOVER);
+                    }
+                }
+                self.nodes.insert(id, stored);
+            }
+        }
+
+        // Ensure parents of removed nodes have up-to-date `children` slices.
+        if !delta.removed_ids.is_empty() && !delta.document_reset {
+            for (id, node) in &mut self.nodes {
+                if let Some(src) = self.inner.get(*id)
+                    && node.children != src.child_ids
+                {
+                    node.children.clone_from(&src.child_ids);
+                }
+            }
+        }
+
+        if let Some(new_focus) = delta.focus_changed {
+            for n in self.nodes.values_mut() {
+                n.interaction_states.remove(FyreInteractionStates::FOCUS);
+            }
+            if let Some(target_id) = new_focus
+                && let Some(target) = self.nodes.get_mut(&target_id)
+            {
+                target.interaction_states.insert(FyreInteractionStates::FOCUS);
+            }
+            self.focused_node_from_commit = Some(new_focus);
+        }
+
+        for cmd in &delta.scroll_commands {
+            match *cmd {
+                ScrollCommand::ScrollTo { node_id, x, y, animated } => {
                     self.pending_scrolls.push(FyrePendingScroll::ScrollTo {
-                        node_id: *node_id,
-                        x: *x,
-                        y: *y,
-                        animated: *animated,
+                        node_id,
+                        x,
+                        y,
+                        animated,
                     });
                 }
-                RenderOp::ScrollIntoView { node_id, anchor, animated } => {
+                ScrollCommand::ScrollIntoView { node_id, anchor, animated } => {
                     self.pending_scrolls.push(FyrePendingScroll::ScrollIntoView {
-                        node_id: *node_id,
-                        anchor: *anchor,
-                        animated: *animated,
+                        node_id,
+                        anchor,
+                        animated,
                     });
-                }
-                RenderOp::SetInternedStyles { node_id, style_indices } => {
-                    if let Some(node) = self.nodes.get_mut(node_id) {
-                        node.resolved_styles = commit
-                            .resolve_styles(style_indices)
-                            .into_iter()
-                            .map(str::to_owned)
-                            .collect();
-                    }
-                }
-                RenderOp::ClearStyles { node_id } => {
-                    if let Some(node) = self.nodes.get_mut(node_id) {
-                        node.resolved_styles.clear();
-                    }
                 }
             }
         }
     }
 
-    /// Consumes and returns whether a commit sequence gap triggered a resync request.
+    /// Consumes and returns whether a commit sequence gap or rollback triggered a resync request.
     pub fn take_needs_resync(&mut self) -> bool {
         let v = self.needs_resync;
         self.needs_resync = false;
         v
     }
 
-    /// Returns whether a sequence gap/wrap was detected on the latest commit.
+    /// Returns whether a sequence gap/rollback triggered a resync request on the latest commit.
     #[must_use]
     pub const fn needs_resync(&self) -> bool {
         self.needs_resync
     }
 
-    /// Consumes a programmatic focus change emitted by [`RenderOp::SetFocus`], if any.
+    /// Consumes a programmatic focus change emitted by [`fyre_bridge::RenderOp::SetFocus`], if any.
     pub fn take_commit_focus(&mut self) -> Option<Option<FyreNodeId>> {
         self.focused_node_from_commit.take()
     }
 
-    /// Drains pending [`RenderOp::ScrollTo`] / [`RenderOp::ScrollIntoView`] commands.
+    /// Drains pending [`fyre_bridge::RenderOp::ScrollTo`] / `ScrollIntoView` commands.
     pub fn drain_pending_scrolls(&mut self) -> Vec<FyrePendingScroll> {
         std::mem::take(&mut self.pending_scrolls)
     }
 
-    /// Applies an optimistic local `$binding` attribute mutation before the host round-trip.
-    pub fn apply_local_attribute_mutation(
-        &mut self,
-        node_id: FyreNodeId,
-        name: &str,
-        value: Option<&str>,
-    ) -> bool {
-        let Some(node) = self.nodes.get_mut(&node_id) else {
-            return false;
-        };
-        let canonical = name
-            .strip_prefix('$')
-            .or_else(|| name.strip_prefix("bind-"))
-            .unwrap_or(name);
-        if let Some(v) = value {
-            node.attributes.insert(canonical.to_owned(), v.to_owned());
-            if canonical == "style" {
-                node.inline_style = Some(v.to_owned());
-            }
-        } else {
-            node.attributes.remove(canonical);
-            if canonical == "style" {
-                node.inline_style = None;
-            }
-        }
-        sync_stored_node_state(node);
-        true
-    }
-
     /// Shrinks internal hash map & buffer capacity when memory pressure occurs.
     pub fn shrink_if_needed(&mut self) {
+        self.inner.shrink_if_needed();
         if self.nodes.capacity() > self.nodes.len().saturating_mul(2).saturating_add(16) {
             self.nodes.shrink_to_fit();
         }
@@ -368,7 +356,8 @@ impl FyreStore {
         }
     }
 
-    /// Serializes the current DOM tree to compact JSON for DevTools (`DOM.getDocument`).
+    /// Serializes the current DOM tree iteratively to compact JSON for DevTools (`DOM.getDocument`).
+    /// Safe at 2,000+ tree nesting depth (zero recursion).
     #[must_use]
     pub fn to_dom_json(&self) -> String {
         let Some(root_id) = self.root else {
@@ -376,44 +365,67 @@ impl FyreStore {
         };
         let mut root_map = BTreeMap::new();
         #[allow(clippy::cast_precision_loss)]
-        root_map.insert("revision".to_owned(), JsonValue::Number(self.revision as f64));
+        root_map.insert("revision".to_owned(), JsonValue::Number(self.revision() as f64));
         #[allow(clippy::cast_precision_loss)]
         root_map.insert("nodeCount".to_owned(), JsonValue::Number(self.nodes.len() as f64));
-        root_map.insert("root".to_owned(), self.node_to_json(root_id, 0));
+        root_map.insert("root".to_owned(), self.node_to_json_iterative(root_id));
         JsonValue::Object(root_map).to_json_string()
     }
 
-    fn node_to_json(&self, id: FyreNodeId, depth: usize) -> JsonValue {
-        if depth > 128 {
-            return JsonValue::Null;
+    fn node_to_json_iterative(&self, root_id: FyreNodeId) -> JsonValue {
+        enum Task {
+            Visit(FyreNodeId, usize),
+            Build(FyreNodeId, usize),
         }
-        let Some(node) = self.nodes.get(&id) else {
-            return JsonValue::Null;
-        };
-        let mut m = BTreeMap::new();
-        #[allow(clippy::cast_precision_loss)]
-        m.insert("id".to_owned(), JsonValue::Number(node.id.0 as f64));
-        m.insert("tag".to_owned(), JsonValue::String(node.tag.clone()));
-        if !node.text.is_empty() {
-            m.insert("text".to_owned(), JsonValue::String(node.text.clone()));
+        const MAX_JSON_DEPTH: usize = 256;
+        let mut stack = vec![Task::Visit(root_id, 0)];
+        let mut built: Vec<JsonValue> = Vec::new();
+
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Visit(id, depth) => {
+                    let Some(node) = self.nodes.get(&id) else {
+                        built.push(JsonValue::Null);
+                        continue;
+                    };
+                    if depth >= MAX_JSON_DEPTH {
+                        built.push(JsonValue::Null);
+                        continue;
+                    }
+                    stack.push(Task::Build(id, node.children.len()));
+                    for &cid in node.children.iter().rev() {
+                        stack.push(Task::Visit(cid, depth + 1));
+                    }
+                }
+                Task::Build(id, child_count) => {
+                    let kids = built.split_off(built.len().saturating_sub(child_count));
+                    let Some(node) = self.nodes.get(&id) else {
+                        built.push(JsonValue::Null);
+                        continue;
+                    };
+                    let mut m = BTreeMap::new();
+                    #[allow(clippy::cast_precision_loss)]
+                    m.insert("id".to_owned(), JsonValue::Number(node.id.0 as f64));
+                    m.insert("tag".to_owned(), JsonValue::String(node.tag.clone()));
+                    if !node.text.is_empty() {
+                        m.insert("text".to_owned(), JsonValue::String(node.text.clone()));
+                    }
+                    if !node.attributes.is_empty() {
+                        let attrs = node
+                            .attributes
+                            .iter()
+                            .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+                            .collect();
+                        m.insert("attributes".to_owned(), JsonValue::Object(attrs));
+                    }
+                    if !kids.is_empty() {
+                        m.insert("children".to_owned(), JsonValue::Array(kids));
+                    }
+                    built.push(JsonValue::Object(m));
+                }
+            }
         }
-        if !node.attributes.is_empty() {
-            let attrs = node
-                .attributes
-                .iter()
-                .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
-                .collect();
-            m.insert("attributes".to_owned(), JsonValue::Object(attrs));
-        }
-        if !node.children.is_empty() {
-            let kids = node
-                .children
-                .iter()
-                .map(|&cid| self.node_to_json(cid, depth + 1))
-                .collect();
-            m.insert("children".to_owned(), JsonValue::Array(kids));
-        }
-        JsonValue::Object(m)
+        built.pop().unwrap_or(JsonValue::Null)
     }
 
     /// Replaces the entire store contents directly from a [`FyreSubtreeNode`] snapshot.
@@ -421,11 +433,37 @@ impl FyreStore {
         self.load_subtree_with_id_offset(root, 0);
     }
 
-    /// Replaces the store contents from `root`, offsetting every node ID by `id_offset` so
-    /// overlay templates (e.g. VML §5 lifecycle overlays) never collide with main DOM node IDs.
+    /// Replaces the store contents iteratively from `root`, offsetting every node ID by `id_offset`
+    /// so overlay templates (e.g. VML §5 lifecycle overlays) never collide with main DOM node IDs.
     pub fn load_subtree_with_id_offset(&mut self, root: &FyreSubtreeNode, id_offset: u64) {
         self.nodes.clear();
-        self.insert_subtree_offset(root, None, id_offset);
+        let mut stack: Vec<(&FyreSubtreeNode, Option<FyreNodeId>)> = vec![(root, None)];
+        while let Some((subtree, parent)) = stack.pop() {
+            let mapped_id = FyreNodeId(subtree.id.0.wrapping_add(id_offset));
+            let child_ids: Vec<FyreNodeId> = subtree
+                .children
+                .iter()
+                .map(|c| FyreNodeId(c.id.0.wrapping_add(id_offset)))
+                .collect();
+            let stored = StoredNode {
+                id: mapped_id,
+                kind: subtree.kind,
+                tag: subtree.tag.clone(),
+                text: subtree.text.clone(),
+                attributes: subtree.attributes.clone(),
+                children: child_ids,
+                parent,
+                inline_style: subtree.inline_style.clone(),
+                resolved_styles: subtree.resolved_styles.clone(),
+                control_state: subtree.control_state.clone(),
+                interaction_states: subtree.interaction_states,
+                acknowledged_edit_revision: 0,
+            };
+            self.nodes.insert(mapped_id, stored);
+            for child in subtree.children.iter().rev() {
+                stack.push((child, Some(mapped_id)));
+            }
+        }
         self.root = Some(FyreNodeId(root.id.0.wrapping_add(id_offset)));
     }
 
@@ -464,10 +502,10 @@ impl FyreStore {
         self.nodes.len()
     }
 
-    /// Returns the latest committed revision number.
+    /// Returns the latest committed sequence / revision number.
     #[must_use]
     pub const fn revision(&self) -> u64 {
-        self.revision
+        self.inner.last_applied_sequence()
     }
 
     /// Returns the most recently received interned style table.
@@ -548,139 +586,36 @@ impl FyreStore {
         out
     }
 
-    fn insert_subtree(&mut self, subtree: &FyreSubtreeNode, parent: Option<FyreNodeId>) {
-        self.insert_subtree_offset(subtree, parent, 0);
-    }
-
-    fn insert_subtree_offset(
-        &mut self,
-        subtree: &FyreSubtreeNode,
-        parent: Option<FyreNodeId>,
-        id_offset: u64,
-    ) {
-        let mapped_id = FyreNodeId(subtree.id.0.wrapping_add(id_offset));
-        let child_ids: Vec<FyreNodeId> = subtree
-            .children
-            .iter()
-            .map(|c| FyreNodeId(c.id.0.wrapping_add(id_offset)))
-            .collect();
-        let stored = StoredNode {
-            id: mapped_id,
-            kind: subtree.kind,
-            tag: subtree.tag.clone(),
-            text: subtree.text.clone(),
-            attributes: subtree.attributes.clone(),
-            children: child_ids,
-            parent,
-            inline_style: subtree.inline_style.clone(),
-            resolved_styles: subtree.resolved_styles.clone(),
-            control_state: subtree.control_state.clone(),
-            interaction_states: subtree.interaction_states,
-        };
-        self.nodes.insert(mapped_id, stored);
-
-        for child in &subtree.children {
-            self.insert_subtree_offset(child, Some(mapped_id), id_offset);
+    /// O(direct-children) non-recursive text summary for geometry snapshot sync (eliminates O(N²)
+    /// subtree walks on large documents).
+    #[must_use]
+    pub fn direct_text_summary(&self, node_id: FyreNodeId) -> Option<String> {
+        let node = self.nodes.get(&node_id)?;
+        if !node.text.is_empty() {
+            let t = node.text.trim();
+            if !t.is_empty() {
+                return Some(t.to_owned());
+            }
         }
-    }
-
-    fn insert_child(&mut self, parent_id: FyreNodeId, child_id: FyreNodeId, index: usize) {
-        if !self.nodes.contains_key(&parent_id) || !self.nodes.contains_key(&child_id) {
-            return;
-        }
-        if let Some(old_parent_id) = self.nodes.get(&child_id).and_then(|n| n.parent)
-            && let Some(old_parent) = self.nodes.get_mut(&old_parent_id)
-        {
-            old_parent.children.retain(|&id| id != child_id);
-        }
-        if let Some(child) = self.nodes.get_mut(&child_id) {
-            child.parent = Some(parent_id);
-        }
-        if let Some(parent) = self.nodes.get_mut(&parent_id) {
-            parent.children.retain(|&id| id != child_id);
-            let clamped = index.min(parent.children.len());
-            parent.children.insert(clamped, child_id);
-        }
-    }
-
-    fn remove_subtree(&mut self, node_id: FyreNodeId) {
-        if self.root == Some(node_id) {
-            self.root = None;
-        }
-        if let Some(parent_id) = self.nodes.get(&node_id).and_then(|n| n.parent)
-            && let Some(parent) = self.nodes.get_mut(&parent_id)
-        {
-            parent.children.retain(|&id| id != node_id);
-        }
-        let mut stack = vec![node_id];
-        while let Some(id) = stack.pop() {
-            if let Some(removed) = self.nodes.remove(&id) {
-                for child_id in removed.children {
-                    stack.push(child_id);
+        let mut out = String::new();
+        for &cid in node.children.iter().take(64) {
+            if let Some(child) = self.nodes.get(&cid)
+                && child.kind == FyreNodeKind::Text
+            {
+                out.push_str(&child.text);
+                if out.len() >= 512 {
+                    break;
                 }
             }
         }
-    }
-}
-
-fn sync_stored_node_state(node: &mut StoredNode) {
-    if node.kind != FyreNodeKind::Element {
-        return;
-    }
-    let had_focus = node.interaction_states.contains(FyreInteractionStates::FOCUS);
-    let had_hover = node.interaction_states.contains(FyreInteractionStates::HOVER);
-    let inferred = vml_parser::infer_interaction_states(&node.attributes, node.control_state.as_ref());
-    node.interaction_states = inferred;
-    if had_focus && !node.attributes.contains_key("focused") {
-        node.interaction_states.insert(FyreInteractionStates::FOCUS);
-    }
-    if had_hover && !node.attributes.contains_key("hover") {
-        node.interaction_states.insert(FyreInteractionStates::HOVER);
-    }
-    if let Some(checked_attr) = node.attributes.get("checked") {
-        let checked = vml_parser::parse_bool_attr(checked_attr);
-        node.interaction_states.set(FyreInteractionStates::CHECKED, checked);
-        if matches!(node.control_state, Some(FyreControlState::Bool(_))) {
-            node.control_state = Some(FyreControlState::Bool(checked));
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
         }
-    }
-    if let Some(val) = node.attributes.get("value") {
-        match node.control_state {
-            Some(FyreControlState::Text(_)) => {
-                node.control_state = Some(FyreControlState::Text(val.clone()));
-            }
-            Some(FyreControlState::TextWithSelection { selection_start, selection_end, .. }) => {
-                node.control_state = Some(FyreControlState::TextWithSelection {
-                    value: val.clone(),
-                    selection_start,
-                    selection_end,
-                });
-            }
-            Some(FyreControlState::Number(_)) => {
-                if let Ok(n) = val.parse::<f64>()
-                    && n.is_finite()
-                {
-                    node.control_state = Some(FyreControlState::Number(n));
-                }
-            }
-            Some(FyreControlState::NumberWithBounds { min, max, step, .. }) => {
-                if let Ok(n) = val.parse::<f64>()
-                    && n.is_finite()
-                {
-                    node.control_state = Some(FyreControlState::NumberWithBounds {
-                        value: n,
-                        min,
-                        max,
-                        step,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(sel) = node.attributes.get("selected")
-        && matches!(node.control_state, Some(FyreControlState::Selection(_)))
-    {
-        node.control_state = Some(FyreControlState::Selection(sel.clone()));
+        node.attr("label")
+            .or_else(|| node.attr("aria-label"))
+            .or_else(|| node.attr("alt"))
+            .or_else(|| node.attr("value"))
+            .map(str::to_owned)
     }
 }

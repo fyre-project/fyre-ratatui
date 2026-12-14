@@ -1,9 +1,0 @@
-[package]
-name = "fyre-bridge"
-description = "Core Fyre VML 2.0 (text/ratatui+vml) and VSS 1.0 (text/ratatui+vss) bridge, parser, cascade engine, and local mock host"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-authors.workspace = true
-
-[dependencies]

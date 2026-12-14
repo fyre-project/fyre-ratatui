@@ -18,6 +18,70 @@ pub const MAX_MODIFIERS_PER_NODE: usize = 128;
 /// Maximum entries in the generation-invalidated LRU modifier resolution cache.
 pub const MODIFIER_CACHE_CAPACITY: usize = 512;
 
+/// Canonical built-in Ratatui VSS modifier names (1:1 source of truth shared with
+/// [`crate::dialect_capabilities`] and `DialectManifest`).
+pub const BUILTIN_MODIFIERS: &[&str] = &[
+    "fg",
+    "bg",
+    "bold",
+    "italic",
+    "underlined",
+    "underline",
+    "dim",
+    "reversed",
+    "reverse",
+    "crossed_out",
+    "crossed-out",
+    "strikethrough",
+    "slow_blink",
+    "slow-blink",
+    "rapid_blink",
+    "rapid-blink",
+    "hidden",
+    "border",
+    "borders",
+    "border_type",
+    "border_fg",
+    "border-fg",
+    "border_bg",
+    "border-bg",
+    "border_style",
+    "title",
+    "title_alignment",
+    "title-alignment",
+    "padding",
+    "width",
+    "height",
+    "min_width",
+    "max_width",
+    "min_height",
+    "max_height",
+    "flex",
+    "align",
+    "alignment",
+    "gap",
+    "focus_fg",
+    "focus-fg",
+    "focus_bg",
+    "focus-bg",
+    "focus_border",
+    "focus-border",
+    "highlight_fg",
+    "highlight-fg",
+    "highlight_bg",
+    "highlight-bg",
+    "highlight_style",
+    "highlight_symbol",
+    "highlight-symbol",
+    "gauge_fg",
+    "gauge-fg",
+    "gauge_bg",
+    "gauge-bg",
+    "gauge_style",
+    "wrap",
+    "reset",
+];
+
 /// Callback invoked for custom VSS modifiers registered on [`ModifierRegistry`].
 pub type CustomModifierFn =
     Arc<dyn Fn(&str, &mut RatatuiResolvedStyle) -> Result<(), String> + Send + Sync>;
@@ -244,8 +308,16 @@ impl ModifierRegistry {
         node: &StoredNode,
         diagnostics: &mut Vec<FyreDiagnostic>,
     ) -> RatatuiResolvedStyle {
+        if node.attributes.is_empty()
+            && node.resolved_styles.is_empty()
+            && node.inline_style.is_none()
+        {
+            return RatatuiResolvedStyle::default();
+        }
         let mut resolved = RatatuiResolvedStyle::default();
-        apply_element_attributes(node, &mut resolved, diagnostics);
+        if !node.attributes.is_empty() {
+            apply_element_attributes(node, &mut resolved, diagnostics);
+        }
 
         let statements: Vec<String> = if !node.resolved_styles.is_empty() {
             node.resolved_styles.clone()
@@ -757,8 +829,11 @@ pub fn parse_color(raw: &str) -> Option<Color> {
         return None;
     }
 
-    // Hex colors: #rgb or #rrggbb
+    // Hex colors: #rgb or #rrggbb (strictly ASCII hex digits to prevent UTF-8 boundary panics on e.g. `#☃`).
     if let Some(hex) = trimmed.strip_prefix('#') {
+        if !hex.is_ascii() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         if hex.len() == 3 {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
             let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
@@ -999,8 +1074,16 @@ pub fn resolve_node_style(
     node: &StoredNode,
     diagnostics: &mut Vec<FyreDiagnostic>,
 ) -> RatatuiResolvedStyle {
+    if node.attributes.is_empty()
+        && node.resolved_styles.is_empty()
+        && node.inline_style.is_none()
+    {
+        return RatatuiResolvedStyle::default();
+    }
     let mut resolved = RatatuiResolvedStyle::default();
-    apply_element_attributes(node, &mut resolved, diagnostics);
+    if !node.attributes.is_empty() {
+        apply_element_attributes(node, &mut resolved, diagnostics);
+    }
 
     if !node.resolved_styles.is_empty() {
         parse_and_apply_modifiers_for_tag(

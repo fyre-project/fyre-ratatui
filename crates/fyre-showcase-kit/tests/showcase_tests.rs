@@ -90,11 +90,12 @@ fn terminal_native_presets_update_accept_header_and_ascii_mono_fallback() {
     ));
     let desk = app.render_dump(120, 36, false);
     assert!(desk.contains("text/ratatui+vml"));
-    assert!(desk.contains("target=desktop"));
+    assert!(desk.contains("target=terminal"));
+    assert!(desk.contains("color-depth=truecolor"));
 
     assert!(app.controller.activate_element_by_id("preset-ssh"));
     let ssh = app.render_dump(120, 36, false);
-    assert!(ssh.contains("target=ssh"));
+    assert!(ssh.contains("target=terminal"));
     assert!(ssh.contains("color-depth=256"));
 
     assert!(app.controller.activate_element_by_id("preset-mono"));
@@ -174,12 +175,12 @@ fn controls_forms_collections_charts_and_animations_interact_cleanly() {
     let after_dlg = app.render_dump(120, 36, false);
     assert!(after_dlg.contains("ratatui-0.30!"));
 
-    // Forms: two-way TextInput + Checkbox + Stepper + Reset
+    // Forms: unidirectional EditControl TextInput + Checkbox + Stepper + Reset
     app.controller.select_route(ShowcaseRoute::Forms);
     let _ = app.render_dump(120, 36, false);
     assert!(app.controller.edit_control_by_id(
         "form-username",
-        FyreControlState::Text("grace.hopper".to_owned()),
+        FyreControlState::text("grace.hopper"),
     ));
     assert!(app.controller.activate_element_by_id("form-subscribe"));
     assert!(app.controller.activate_element_by_id("form-replicas"));
@@ -876,8 +877,8 @@ fn narrow_source_inspector_no_overlap_haptics_flash_and_tiny_terminal_safety() {
     // 2. BellHapticsCapability triggers visual [BELL] flash in status bar
     app.controller
         .engine
-        .invoke_capability("haptics", "bell", "{}")
-        .expect("haptics bell");
+        .invoke_capability("fyre.haptics", "trigger", r#"{"style":"medium"}"#)
+        .expect("haptics trigger");
     app.controller.tick();
     let flashed = app.render_dump(120, 36, false);
     assert!(flashed.contains("[BELL]"), "expected visual haptics flash in footer:\n{flashed}");

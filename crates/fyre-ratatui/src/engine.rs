@@ -1,8 +1,9 @@
 //! Reactive Fyre tab session and engine orchestrating [`FyreHost`] channels, boot-time
-//! `DialectManifest` emission, capabilities, custom element/function/modifier registries,
-//! 16-entry LRU frozen back-stack snapshots, navigation presentations (`Sheet` vs
+//! `DialectManifest` emission, 7 canonical `fyre.*` capabilities, custom element/function/modifier
+//! registries, 16-entry LRU frozen back-stack snapshots, navigation presentations (`Sheet` vs
 //! `FullScreenCover`), deep links, 64 KiB restorable state, reachability monitoring,
-//! memory pressure handling, and local DevTools.
+//! physical TRBL `FyreCssEnv`, binary `FyreFontFacePayload`, memory pressure handling,
+//! strict unidirectional input flow, and debug-only DevTools.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -10,25 +11,34 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use fyre_bridge::{
-    FYRE_DIALECT, FyreClientProfile, FyreConnectionState, FyreConsoleMessage, FyreDevToolsInfo,
-    FyreDevToolsOptions, FyreDiagnostic, FyreDiagnosticLog, FyreDialectCapabilities,
-    FyreDialectManifest, FyreDialogKind, FyreDialogRequest, FyreDialogResponse, FyreHost,
-    FyreHostEvent, FyreImePhase, FyreInputEvent, FyreInteractionStates, FyreLifecycleTemplate,
-    FyreLifecycleTemplateStore, FyreLifecycleTemplateTier, FyreMemoryPressureLevel,
-    FyreNavigationEvent, FyreNavigationKind, FyreNodeId, FyrePresentationHint,
-    FyreReachabilityState, FyreSubtreeNode, FyreTabId, FyreUserPreferences, FyreViewportMetrics,
-    GeometrySnapshot, LocalVmlMockHost, diag_codes,
+    DraftReconcileAction, FyreClientProfile, FyreConnectionState, FyreConsoleMessage,
+    FyreControlState, FyreCssEnv, FyreDiagnostic, FyreDiagnosticLog, FyreDialectCapabilities,
+    FyreDialectManifest, FyreDialogKind, FyreDialogRequest, FyreDialogResponse,
+    FyreFontFacePayload, FyreHost, FyreHostEvent, FyreImePhase, FyreInputEvent,
+    FyreInteractionStates, FyreLifecycleTemplate, FyreLifecycleTemplateStore,
+    FyreLifecycleTemplateTier, FyreMemoryPressureLevel, FyreNavigationEvent, FyreNavigationKind,
+    FyreNodeId, FyrePresentationHint, FyreReachabilityState, FyreSubtreeNode, FyreTabId,
+    FyreTextDraftState, FyreUserPreferences, FyreViewportMetrics, GeometrySnapshot,
+    LocalVmlMockHost, MAX_HISTORY_DELTA, RenderOp, UrlContext, diag_codes, next_commit_sequence,
+    sanitize_url,
 };
+#[cfg(all(debug_assertions, not(doctest)))]
+use fyre_bridge::{FyreDevToolsInfo, FyreDevToolsOptions};
 
-use crate::capabilities::{FyreCapability, FyreCapabilityRegistry, canonical_capability_id};
+use crate::FYRE_DIALECT;
+use crate::capabilities::{FyreCapability, FyreCapabilityRegistry};
+#[cfg(all(debug_assertions, not(doctest)))]
 use crate::devtools::FyreDevToolsServer;
 use crate::media::FyreImageCache;
-use crate::registry::{FyreElementDescriptor, FyreElementRegistry};
+use crate::registry::{FyreElementDescriptor, FyreElementRegistry, builtin_element_specs};
 use crate::runtime::{
     FyreDeepLinkRouter, FyreReachabilityMonitor, FyreRestorableSessionState, RestorableTabState,
+    profile_cols, profile_rows,
 };
 use crate::store::{FyrePendingScroll, FyreStore};
-use crate::style::{ModifierRegistry, RatatuiResolvedStyle, probe_modifier_signature};
+use crate::style::{
+    BUILTIN_MODIFIERS, ModifierRegistry, RatatuiResolvedStyle, probe_modifier_signature,
+};
 
 /// Maximum frozen back-stack snapshots cached per tab (LRU evicted beyond 16 entries).
 pub const MAX_FROZEN_SNAPSHOTS: usize = 16;
@@ -39,148 +49,24 @@ pub struct FrozenBackSnapshot {
     pub entry_index: usize,
     pub url: String,
     pub store: FyreStore,
-    pub scroll_offset: u16,
+    pub scroll_offset: u32,
     pub focused_node: Option<FyreNodeId>,
 }
 
 /// Builds the full [`FyreDialectCapabilities`] manifest advertising every Ratatui 0.30.2 widget,
-/// VSS modifier, and terminal feature supported by `fyre-ratatui`.
+/// VSS modifier, and terminal feature supported by `fyre-ratatui` with strict 1:1 parity against
+/// [`builtin_element_specs`] and [`BUILTIN_MODIFIERS`].
 #[must_use]
 pub fn dialect_capabilities() -> FyreDialectCapabilities {
     let mut caps = FyreDialectCapabilities::empty(FYRE_DIALECT);
 
-    for tag in [
-        "vml",
-        "head",
-        "body",
-        // Layouts
-        "VStack",
-        "Column",
-        "HStack",
-        "Row",
-        "ZStack",
-        "Overlay",
-        "Grid",
-        "Spacer",
-        "Divider",
-        "Rule",
-        "ScrollView",
-        "Center",
-        "Block",
-        "Card",
-        "Panel",
-        // Typography
-        "Text",
-        "Paragraph",
-        "Span",
-        "Line",
-        "Markdown",
-        "Badge",
-        "Tag",
-        "StatusBadge",
-        "Code",
-        "Heading",
-        "Label",
-        // Media & Icons
-        "AsyncImage",
-        "Image",
-        // Interactive controls
-        "Button",
-        "TextInput",
-        "Input",
-        "TextField",
-        "TextArea",
-        "SearchBar",
-        "Select",
-        "Option",
-        "Checkbox",
-        "Toggle",
-        "Switch",
-        "RadioGroup",
-        "RadioItem",
-        "Slider",
-        "Stepper",
-        "Tabs",
-        "Tab",
-        "Link",
-        // Data visualization, indicators & motion
-        "List",
-        "ListItem",
-        "Table",
-        "Cell",
-        "Gauge",
-        "LineGauge",
-        "ProgressBar",
-        "ProgressView",
-        "Sparkline",
-        "BarChart",
-        "Bar",
-        "Canvas",
-        "CanvasLine",
-        "CanvasRect",
-        "CanvasCircle",
-        "CanvasWave",
-        "CanvasOrbit",
-        "Spinner",
-        "PhaseAnimator",
-        "AnimatedCounter",
-        // Overlays & presentations
-        "Modal",
-        "Popup",
-        "Sheet",
-        "FullScreenCover",
-        "Clear",
-    ] {
-        caps = caps.with_element(tag);
+    // 1:1 Manifest Truth: every non-envelope element comes directly from `builtin_element_specs()`.
+    for spec in builtin_element_specs() {
+        caps = caps.with_element(spec.tag_name);
     }
 
-    for modifier in [
-        "fg",
-        "bg",
-        "bold",
-        "italic",
-        "underlined",
-        "underline",
-        "dim",
-        "reversed",
-        "reverse",
-        "crossed_out",
-        "strikethrough",
-        "slow_blink",
-        "rapid_blink",
-        "hidden",
-        "border",
-        "borders",
-        "border_type",
-        "border_fg",
-        "border_bg",
-        "border_style",
-        "title",
-        "title_alignment",
-        "padding",
-        "width",
-        "height",
-        "min_width",
-        "max_width",
-        "min_height",
-        "max_height",
-        "flex",
-        "align",
-        "alignment",
-        "gap",
-        "focus_fg",
-        "focus_bg",
-        "focus_border",
-        "highlight_fg",
-        "highlight_bg",
-        "highlight_style",
-        "highlight_symbol",
-        "gauge_fg",
-        "gauge_bg",
-        "gauge_style",
-        "wrap",
-        "reset",
-    ] {
+    // 1:1 Modifier Truth: every supported modifier comes directly from `BUILTIN_MODIFIERS`.
+    for &modifier in BUILTIN_MODIFIERS {
         caps = caps.with_modifier(modifier);
     }
 
@@ -196,6 +82,7 @@ pub fn dialect_capabilities() -> FyreDialectCapabilities {
         "unicode",
         "mouse",
         "scroll",
+        "lazy-vstack",
         "sparkline",
         "barchart",
         "gauge",
@@ -219,18 +106,22 @@ pub fn dialect_capabilities() -> FyreDialectCapabilities {
     caps.with_signature_probe(probe_modifier_signature)
 }
 
-/// Live client-side state for a single Fyre tab, holding its O(1) [`FyreStore`], navigation
-/// history metadata, 16-entry LRU frozen back-stack snapshots, distinct `Sheet` vs
+/// Live client-side state for a single Fyre tab, holding its transactional [`FyreStore`],
+/// navigation history metadata, 16-entry LRU frozen back-stack snapshots, distinct `Sheet` vs
 /// `FullScreenCover` presentations, connection state, modal dialog state, lifecycle templates,
-/// thread-safe [`GeometrySnapshot`], WAI-ARIA announcements, and scroll/focus/hover state.
+/// physical TRBL [`FyreCssEnv`], received binary [`FyreFontFacePayload`]s, thread-safe
+/// [`GeometrySnapshot`], WAI-ARIA announcements, unidirectional [`FyreTextDraftState`]s, and
+/// scroll/focus/hover state.
 #[derive(Debug, Clone)]
 pub struct FyreTabSession {
     /// Tab identifier assigned by the host.
     pub tab_id: FyreTabId,
-    /// O(1) reactive DOM store updated from [`fyre_bridge::RenderCommit`]s.
+    /// Transactional O(1) reactive DOM store updated from [`fyre_bridge::RenderCommit`]s.
     pub store: FyreStore,
     /// Current committed or requested URL/route path.
     pub current_url: String,
+    /// Most recently committed URL/route path (never overwritten by a failed `Started` event).
+    pub last_committed_url: Option<String>,
     /// Ordered history URLs observed on this tab.
     pub history_urls: Vec<String>,
     /// Optional document `<title>` from `<head>`.
@@ -265,16 +156,20 @@ pub struct FyreTabSession {
     pub dialog_selected_confirm: bool,
     /// Currently active VML §5 lifecycle template and winning tier, if any.
     pub active_lifecycle: Option<(FyreLifecycleTemplate, FyreLifecycleTemplateTier)>,
-    /// Synchronized 4-tier VML §5 lifecycle template store.
+    /// Synchronized 4-tier origin-keyed VML §5 lifecycle template store.
     pub lifecycle_store: FyreLifecycleTemplateStore,
     /// Active terminal capability profile (color depth, Unicode fallback, reduced motion).
     pub client_profile: FyreClientProfile,
+    /// Physical TRBL safe-area & keyboard CSS environment (`SPEC.md` §3.4).
+    pub css_env: FyreCssEnv,
+    /// Binary `@font-face` / `<FontFace>` payloads received from the host (raw `font_bytes` preserved).
+    pub font_faces: Vec<FyreFontFacePayload>,
     /// Currently focused interactive DOM node ID, if any.
     pub focused_node: Option<FyreNodeId>,
     /// Currently hovered DOM node ID (`MouseEventKind::Moved`), if any.
     pub hovered_node: Option<FyreNodeId>,
-    /// Vertical viewport scroll offset in rows.
-    pub scroll_offset: u16,
+    /// Vertical viewport scroll offset in rows (unbounded `u32`, zero 512-row ceiling).
+    pub scroll_offset: u32,
     /// Monotonic animation frame tick counter.
     pub tick: u64,
     /// Last commit application latency in microseconds.
@@ -287,7 +182,7 @@ pub struct FyreTabSession {
     pub last_failed_url: Option<String>,
     /// Thread-safe Zig `crane-mock` geometry table synced on every render.
     pub geometry: Arc<GeometrySnapshot>,
-    /// Node currently highlighted by TUI `NodeHighlightOverlay` (e.g., via DevTools).
+    /// Node currently highlighted by TUI `NodeHighlightOverlay` (e.g., via DevTools in Debug builds).
     pub highlighted_node: Option<FyreNodeId>,
     /// Latest WAI-ARIA `aria-live` announcement for the status bar.
     pub aria_live_announcement: Option<String>,
@@ -307,6 +202,10 @@ pub struct FyreTabSession {
     pub capabilities: FyreCapabilityRegistry,
     /// Per-node character cursor indices for focused `<TextInput>`/`<TextArea>`/`<SearchBar>` controls.
     pub text_cursors: HashMap<FyreNodeId, usize>,
+    /// Per-node unidirectional text drafts reconciled via `acknowledged_edit_revision` (`SPEC.md` §4.4.5).
+    pub text_drafts: HashMap<FyreNodeId, FyreTextDraftState>,
+    /// Monotonic non-zero `edit_revision` generator for `FyreInputEvent::EditControl`.
+    next_edit_revision: u64,
 }
 
 impl FyreTabSession {
@@ -315,8 +214,8 @@ impl FyreTabSession {
     pub fn new(tab_id: FyreTabId, profile: FyreClientProfile) -> Self {
         let geometry = Arc::new(GeometrySnapshot::new());
         geometry.update_viewport(FyreViewportMetrics {
-            width: f64::from(profile.cols),
-            height: f64::from(profile.rows),
+            width: f64::from(profile_cols(&profile)),
+            height: f64::from(profile_rows(&profile)),
             scale_factor: 1.0,
             refresh_rate_hz: 60.0,
         });
@@ -324,6 +223,7 @@ impl FyreTabSession {
             tab_id,
             store: FyreStore::new(),
             current_url: String::new(),
+            last_committed_url: None,
             history_urls: Vec::new(),
             title: None,
             history_depth: 0,
@@ -343,6 +243,8 @@ impl FyreTabSession {
             active_lifecycle: None,
             lifecycle_store: FyreLifecycleTemplateStore::new(),
             client_profile: profile,
+            css_env: FyreCssEnv::default(),
+            font_faces: Vec::new(),
             focused_node: None,
             hovered_node: None,
             scroll_offset: 0,
@@ -362,7 +264,30 @@ impl FyreTabSession {
             image_cache: FyreImageCache::new(),
             capabilities: FyreCapabilityRegistry::new(),
             text_cursors: HashMap::new(),
+            text_drafts: HashMap::new(),
+            next_edit_revision: 0,
         }
+    }
+
+    /// Allocates the next strictly monotonic non-zero `edit_revision` (`1..=u64::MAX`, wrapping to `1`).
+    pub fn next_edit_revision(&mut self) -> u64 {
+        self.next_edit_revision = next_commit_sequence(self.next_edit_revision);
+        self.next_edit_revision
+    }
+
+    /// Returns the active unidirectional text value for `node_id` (preferring an active local draft,
+    /// then server `control_state`, then `value` attribute).
+    #[must_use]
+    pub fn active_text_value(&self, node_id: FyreNodeId) -> Option<String> {
+        if let Some(draft) = self.text_drafts.get(&node_id) {
+            return Some(draft.draft_text.clone());
+        }
+        let node = self.store.node(node_id)?;
+        node.control_state
+            .as_ref()
+            .and_then(FyreControlState::as_text)
+            .map(str::to_owned)
+            .or_else(|| node.attr("value").map(str::to_owned))
     }
 
     /// Returns the character cursor position for `node_id` clamped to `0..=char_len`
@@ -373,10 +298,8 @@ impl FyreTabSession {
             return pos.min(char_len);
         }
         if let Some(node) = self.store.node(node_id)
-            && let Some(fyre_bridge::FyreControlState::TextWithSelection {
-                selection_end: Some(end),
-                ..
-            }) = node.control_state
+            && let Some(FyreControlState::Text { selection_end: Some(end), .. }) =
+                node.control_state
             && end >= 0
         {
             #[allow(clippy::cast_sign_loss)]
@@ -493,7 +416,7 @@ impl FyreTabSession {
                 let target = n
                     .control_state
                     .as_ref()
-                    .and_then(fyre_bridge::FyreControlState::as_number)
+                    .and_then(FyreControlState::as_number)
                     .or_else(|| {
                         matches!(n.tag.as_str(), "Gauge" | "LineGauge" | "ProgressBar" | "ProgressView")
                             .then(|| {
@@ -518,34 +441,77 @@ impl FyreTabSession {
             FyreHostEvent::Commit(commit) if commit.tab_id == self.tab_id => {
                 let start = Instant::now();
                 self.active_frozen_snapshot = None;
-                self.store.apply_commit(&commit);
+                let has_reset = commit
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RenderOp::ReplaceRoot { .. }));
+                let outcome = if self.store.needs_resync() && has_reset {
+                    self.store.apply_resync_commit(&commit)
+                } else {
+                    self.store.apply_commit(&commit)
+                };
                 self.diagnostic_log.record_all(self.store.diagnostics().iter().cloned());
-                if let Some(new_focus) = self.store.take_commit_focus() {
-                    self.focused_node = new_focus;
-                }
-                for scroll in self.store.drain_pending_scrolls() {
-                    match scroll {
-                        FyrePendingScroll::ScrollTo { y, .. } if y.is_finite() => {
-                            #[allow(
-                                clippy::cast_possible_truncation,
-                                clippy::cast_sign_loss
-                            )]
-                            let target_y = y.max(0.0).min(f64::from(u16::MAX)) as u16;
-                            self.scroll_offset = target_y;
-                        }
-                        FyrePendingScroll::ScrollIntoView { node_id, .. } => {
-                            if let Some(rect) = self.geometry.layout_box(node_id)
-                                && rect.y.is_finite()
+
+                if outcome.is_applied() {
+                    if has_reset {
+                        self.text_drafts.clear();
+                        self.text_cursors.clear();
+                    }
+                    // Reconcile any incoming `SetControlState` against active local text drafts
+                    // using `acknowledged_edit_revision` (strict unidirectional flow — §4.4.5).
+                    for op in &commit.ops {
+                        if let RenderOp::SetControlState {
+                            node_id,
+                            state,
+                            acknowledged_edit_revision,
+                        } = op
+                            && let Some(draft) = self.text_drafts.get_mut(node_id)
+                        {
+                            let action =
+                                draft.reconcile_server_state(state, *acknowledged_edit_revision);
+                            if action == DraftReconcileAction::ApplyAuthoritative
+                                && let FyreControlState::Text {
+                                    value,
+                                    selection_end: Some(end),
+                                    ..
+                                } = state
+                                && *end >= 0
                             {
+                                #[allow(clippy::cast_sign_loss)]
+                                let pos = (*end as usize).min(value.chars().count());
+                                self.text_cursors.insert(*node_id, pos);
+                            }
+                        }
+                    }
+
+                    if let Some(new_focus) = self.store.take_commit_focus() {
+                        self.focused_node = new_focus;
+                    }
+                    for scroll in self.store.drain_pending_scrolls() {
+                        match scroll {
+                            FyrePendingScroll::ScrollTo { y, .. } if y.is_finite() => {
                                 #[allow(
                                     clippy::cast_possible_truncation,
                                     clippy::cast_sign_loss
                                 )]
-                                let target_y = rect.y.max(0.0).min(f64::from(u16::MAX)) as u16;
+                                let target_y = y.max(0.0).min(f64::from(u32::MAX)) as u32;
                                 self.scroll_offset = target_y;
                             }
+                            FyrePendingScroll::ScrollIntoView { node_id, .. } => {
+                                if let Some(rect) = self.geometry.layout_box(node_id)
+                                    && rect.y.is_finite()
+                                {
+                                    #[allow(
+                                        clippy::cast_possible_truncation,
+                                        clippy::cast_sign_loss
+                                    )]
+                                    let target_y =
+                                        rect.y.max(0.0).min(f64::from(u32::MAX)) as u32;
+                                    self.scroll_offset = target_y;
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 #[allow(clippy::cast_possible_truncation)]
@@ -561,6 +527,7 @@ impl FyreTabSession {
                     url,
                     title,
                     entry_index,
+                    entry_key: _,
                     can_go_back,
                     can_go_forward,
                     presentation_hint,
@@ -568,6 +535,7 @@ impl FyreTabSession {
                 } if tab_id == self.tab_id => {
                     self.active_frozen_snapshot = None;
                     self.current_url.clone_from(&url);
+                    self.last_committed_url = Some(url.clone());
                     self.title = title;
                     self.entry_index = entry_index;
                     self.history_depth = entry_index.saturating_add(1);
@@ -600,13 +568,30 @@ impl FyreTabSession {
                     self.last_error_message = None;
                     self.last_status_code = None;
                     self.last_failed_url = None;
+                    self.active_lifecycle = None;
+                    self.connection_state = FyreConnectionState::Connected;
                 }
-                FyreNavigationEvent::Failed { tab_id, url, status_code, message }
-                    if tab_id == self.tab_id =>
-                {
-                    self.last_failed_url = Some(url);
+                FyreNavigationEvent::Failed {
+                    tab_id,
+                    url,
+                    status_code,
+                    message,
+                    is_offline,
+                } if tab_id == self.tab_id => {
+                    self.last_failed_url = Some(url.clone());
                     self.last_status_code = status_code;
-                    self.last_error_message = Some(message);
+                    self.last_error_message = Some(message.clone());
+                    self.connection_state = if is_offline {
+                        FyreConnectionState::Disconnected {
+                            reason: Some(message),
+                        }
+                    } else {
+                        FyreConnectionState::Error {
+                            status_code,
+                            message,
+                            failed_url: (!url.is_empty()).then_some(url),
+                        }
+                    };
                 }
                 _ => {}
             },
@@ -637,6 +622,12 @@ impl FyreTabSession {
             }
             FyreHostEvent::LifecycleTemplateChanged { tab_id, active } if tab_id == self.tab_id => {
                 self.active_lifecycle = active;
+            }
+            FyreHostEvent::FontFace { tab_id, font }
+                if tab_id == self.tab_id || tab_id == FyreTabId(0) =>
+            {
+                self.font_faces.retain(|f| f.node_id != font.node_id);
+                self.font_faces.push(font);
             }
             FyreHostEvent::Console(msg) => {
                 self.diagnostic_log.record(msg.to_diagnostic());
@@ -731,13 +722,13 @@ impl FyreTabSession {
         self.focused_node
     }
 
-    /// Adjusts `scroll_offset` clamped within `0..=max_scroll`.
-    pub fn scroll_by(&mut self, delta: i32, max_scroll: u16) {
-        let cur = i32::from(self.scroll_offset);
-        let next = (cur + delta).clamp(0, i32::from(max_scroll));
+    /// Adjusts `scroll_offset` safely clamped within `0..=max_scroll` (zero overflow on `i32::MIN`).
+    pub fn scroll_by(&mut self, delta: i32, max_scroll: u32) {
+        let cur = i64::from(self.scroll_offset);
+        let next = cur.saturating_add(i64::from(delta)).clamp(0, i64::from(max_scroll));
         #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         {
-            self.scroll_offset = next as u16;
+            self.scroll_offset = next as u32;
         }
     }
 
@@ -758,8 +749,9 @@ impl FyreTabSession {
 }
 
 /// High-level native Ratatui Fyre engine wrapping a [`FyreHost`], polling host channel events,
-/// emitting `DialectManifest` at boot, wiring capabilities/custom widgets/modifiers/DevTools,
-/// and maintaining live [`FyreTabSession`] state per tab.
+/// emitting 1:1 `DialectManifest` at boot, wiring all 7 canonical `fyre.*` capabilities,
+/// custom widgets/functions/modifiers, physical TRBL `FyreCssEnv`, binary `FyreFontFacePayload`,
+/// strict unidirectional `EditControl`/`CustomEvent` dispatch, and debug-only hardened DevTools.
 pub struct FyreEngine<H: FyreHost = LocalVmlMockHost> {
     host: H,
     event_rx: Receiver<FyreHostEvent>,
@@ -771,17 +763,24 @@ pub struct FyreEngine<H: FyreHost = LocalVmlMockHost> {
     image_cache: FyreImageCache,
     deep_link_router: FyreDeepLinkRouter,
     reachability: FyreReachabilityMonitor,
+    #[cfg(all(debug_assertions, not(doctest)))]
     devtools: Option<FyreDevToolsServer>,
+    #[cfg(all(debug_assertions, not(doctest)))]
     devtools_highlight_version: u64,
     diagnostic_log: FyreDiagnosticLog,
 }
 
 impl FyreEngine<LocalVmlMockHost> {
     /// Creates a [`FyreEngine`] wrapping a [`LocalVmlMockHost`], automatically advertising
-    /// [`dialect_capabilities()`], wiring built-in TUI capabilities & hooks, and emitting
-    /// the boot-time `DialectManifest`.
+    /// [`dialect_capabilities()`], wiring all 7 canonical `fyre.*` capabilities & hooks, and
+    /// emitting the boot-time 1:1 `DialectManifest`.
     #[must_use]
     pub fn with_local_host(mut host: LocalVmlMockHost) -> Self {
+        if host.client_profile().dialect == "fyre" {
+            let mut profile = host.client_profile().clone();
+            profile.dialect = FYRE_DIALECT.to_owned();
+            host.set_client_profile(profile);
+        }
         host.set_dialect_capabilities(dialect_capabilities());
         Self::new(host)
     }
@@ -789,15 +788,15 @@ impl FyreEngine<LocalVmlMockHost> {
 
 impl<H: FyreHost> FyreEngine<H> {
     /// Wraps any [`FyreHost`] implementation, installs capability & native-function hooks,
-    /// registers the 4 built-in TUI capabilities, and emits the boot-time `DialectManifest`.
+    /// registers all 7 canonical `fyre.*` capabilities, and emits the boot-time `DialectManifest`.
     #[must_use]
     pub fn new(mut host: H) -> Self {
-        // Enable Tier 2 per-origin lifecycle disk cache (`~/.cache/fyre/ratatui/lifecycle/`) by default
-        // unless the host already configured an explicit cache directory.
-        if let Some(lifecycle_store) = host.lifecycle_templates_mut()
-            && lifecycle_store.cache_dir().is_none()
+        // Enable Tier 2 origin-keyed lifecycle disk cache by default unless explicitly configured.
         {
-            lifecycle_store.set_cache_dir(Some(FyreLifecycleTemplateStore::default_cache_dir()));
+            let lifecycle_store = host.lifecycle_templates_mut();
+            if lifecycle_store.cache_dir().is_none() {
+                lifecycle_store.set_cache_dir(Some(FyreLifecycleTemplateStore::default_cache_dir()));
+            }
         }
 
         let event_rx = host.subscribe_events();
@@ -806,7 +805,7 @@ impl<H: FyreHost> FyreEngine<H> {
         let modifier_registry = ModifierRegistry::new();
         let image_cache = FyreImageCache::new();
 
-        // Register built-in capability IDs and bind host invocation hooks.
+        // Register all 7 canonical `fyre.*` capability IDs and bind host invocation hooks.
         for cap_id in capabilities.capability_ids() {
             host.register_capability_id(&cap_id);
         }
@@ -831,7 +830,9 @@ impl<H: FyreHost> FyreEngine<H> {
             image_cache,
             deep_link_router: FyreDeepLinkRouter::new(),
             reachability: FyreReachabilityMonitor::new(),
+            #[cfg(all(debug_assertions, not(doctest)))]
             devtools: None,
+            #[cfg(all(debug_assertions, not(doctest)))]
             devtools_highlight_version: 0,
             diagnostic_log: FyreDiagnosticLog::new(),
         };
@@ -840,13 +841,10 @@ impl<H: FyreHost> FyreEngine<H> {
     }
 
     /// Builds the current [`FyreDialectManifest`] from registered elements, modifiers,
-    /// native functions, and capabilities.
+    /// native functions, and canonical `fyre.*` capabilities.
     #[must_use]
     pub fn build_dialect_manifest(&self) -> FyreDialectManifest {
-        let mut mods: Vec<String> = dialect_capabilities()
-            .supported_modifiers
-            .into_iter()
-            .collect();
+        let mut mods: Vec<String> = BUILTIN_MODIFIERS.iter().copied().map(str::to_owned).collect();
         mods.extend(self.modifier_registry.custom_modifier_names());
         mods.sort();
         mods.dedup();
@@ -857,7 +855,8 @@ impl<H: FyreHost> FyreEngine<H> {
     /// Pushes the current [`FyreDialectManifest`] to the host and updates DevTools if active.
     pub fn emit_dialect_manifest(&mut self) -> bool {
         let manifest = self.build_dialect_manifest();
-        let ok = self.host.register_dialect_manifest(&manifest);
+        let ok = self.host.register_dialect_manifest(&manifest).is_ok();
+        #[cfg(all(debug_assertions, not(doctest)))]
         if let Some(ref dt) = self.devtools
             && let Some(json) = LocalVmlMockHost::dialect_manifest_to_json(&manifest)
         {
@@ -874,25 +873,32 @@ impl<H: FyreHost> FyreEngine<H> {
         id
     }
 
-    /// Unregisters a capability by ID on this engine and host, re-emitting `DialectManifest`.
+    /// Unregisters a capability by exact ID on this engine and host, re-emitting `DialectManifest`.
     pub fn unregister_capability(&mut self, capability_id: &str) -> bool {
-        let canonical = canonical_capability_id(capability_id);
-        let removed = self.capabilities.unregister(canonical);
-        self.host.unregister_capability_id(canonical);
+        let removed = self.capabilities.unregister(capability_id);
+        self.host.unregister_capability_id(capability_id);
         let _ = self.emit_dialect_manifest();
         removed
     }
 
-    /// Invokes a registered capability directly through the host hook bridge.
+    /// Invokes a registered capability strictly by its canonical `fyre.*` ID through the host bridge.
     pub fn invoke_capability(
         &self,
         capability_id: &str,
         method: &str,
         payload_json: &str,
     ) -> Result<String, String> {
-        let canonical = canonical_capability_id(capability_id);
-        self.host
-            .invoke_capability(canonical, method, payload_json)
+        let resp = self
+            .host
+            .invoke_capability(capability_id, method, payload_json)?;
+        // `crane-mock` capability trampolines serialize hook `Err(...)` as `{"error":...}` JSON
+        // with `CRANE_MOCK_OK`; surface top-level capability errors as `Err` to callers.
+        if let Ok(fyre_bridge::JsonValue::Object(map)) = fyre_bridge::JsonValue::parse(&resp)
+            && map.contains_key("error")
+        {
+            return Err(resp);
+        }
+        Ok(resp)
     }
 
     /// Registers a custom widget renderer and refreshes the host `DialectManifest`.
@@ -1080,11 +1086,21 @@ impl<H: FyreHost> FyreEngine<H> {
         self.poll_events();
     }
 
-    /// Replaces the current document in-place (`sameDocumentReplace`) without growing history depth.
+    /// Replaces the current document in-place (`FyrePresentationHint::Replace`) without growing history depth.
     pub fn same_document_replace(&mut self, tab_id: FyreTabId, url: &str, vml: &str) -> bool {
-        let ok = self.host.same_document_replace(tab_id, url, vml);
+        let ok = self
+            .host
+            .load_vml_with_hint(tab_id, url, vml, FyrePresentationHint::Replace);
         self.poll_events();
         ok
+    }
+
+    /// Sets physical TRBL safe-area & keyboard insets (`FyreCssEnv`) on `tab_id` and forwards to host.
+    pub fn set_css_env(&mut self, tab_id: FyreTabId, env: FyreCssEnv) {
+        if let Some(session) = self.sessions.get_mut(&tab_id) {
+            session.css_env = env;
+        }
+        self.host.set_css_env(tab_id, env);
     }
 
     /// Presents VML content as a distinct floating `Sheet` overlay over `tab_id`.
@@ -1115,12 +1131,30 @@ impl<H: FyreHost> FyreEngine<H> {
         false
     }
 
-    /// Dismisses any active `Sheet` or `FullScreenCover` presentation on `tab_id`.
+    /// Dismisses any active `Sheet` or `FullScreenCover` presentation on `tab_id`, optionally
+    /// emitting a unidirectional `"dismiss"` [`FyreInputEvent::CustomEvent`] upward.
     pub fn dismiss_presentation(&mut self, tab_id: FyreTabId) {
-        if let Some(session) = self.sessions.get_mut(&tab_id) {
+        let dismissed_root = self.sessions.get_mut(&tab_id).and_then(|session| {
+            let root_id = session
+                .active_sheet
+                .as_ref()
+                .or(session.active_fullscreen_cover.as_ref())
+                .map(|r| r.id);
             session.active_sheet = None;
             session.active_fullscreen_cover = None;
             session.presentation_hint = FyrePresentationHint::None;
+            root_id
+        });
+        if let Some(node_id) = dismissed_root {
+            self.host.dispatch_input(
+                tab_id,
+                FyreInputEvent::CustomEvent {
+                    node_id,
+                    name: "dismiss".to_owned(),
+                    detail_json: None,
+                },
+            );
+            self.poll_events();
         }
     }
 
@@ -1148,9 +1182,12 @@ impl<H: FyreHost> FyreEngine<H> {
         moved
     }
 
-    /// Traverses `tab_id`'s session history by `delta` entries (`crane_mock_host_go_history`).
+    /// Traverses `tab_id`'s session history by `delta` entries (`crane_mock_host_go_history`),
+    /// safely clamped to `[-MAX_HISTORY_DELTA, MAX_HISTORY_DELTA]` so `i32::MIN`/`isize::MIN`
+    /// never overflow.
     pub fn go_history(&mut self, tab_id: FyreTabId, delta: isize) -> bool {
-        let moved = self.host.go_history(tab_id, delta);
+        let clamped = delta.clamp(-MAX_HISTORY_DELTA, MAX_HISTORY_DELTA);
+        let moved = self.host.go_history(tab_id, clamped);
         if moved && let Some(session) = self.sessions.get_mut(&tab_id) {
             session.scroll_offset = 0;
             session.focused_node = None;
@@ -1223,14 +1260,16 @@ impl<H: FyreHost> FyreEngine<H> {
     /// syncing `client_profile`, `GeometrySnapshot`, and reactive VSS `@media` rules.
     pub fn handle_resize(&mut self, cols: u16, rows: u16) {
         let mut profile = self.host.client_profile().clone();
-        if profile.cols == cols && profile.rows == rows {
+        if profile_cols(&profile) == cols && profile_rows(&profile) == rows {
             return;
         }
-        profile.cols = cols;
-        profile.rows = rows;
+        profile.cols = Some(cols.max(1));
+        profile.rows = Some(rows.max(1));
+        profile.width = u32::from(cols.max(1));
+        profile.height = u32::from(rows.max(1));
         let vp = FyreViewportMetrics {
-            width: f64::from(cols),
-            height: f64::from(rows),
+            width: f64::from(cols.max(1)),
+            height: f64::from(rows.max(1)),
             scale_factor: 1.0,
             refresh_rate_hz: 60.0,
         };
@@ -1245,7 +1284,7 @@ impl<H: FyreHost> FyreEngine<H> {
     pub fn poll_terminal_resize(&mut self) -> bool {
         if let Ok((cols, rows)) = crossterm::terminal::size() {
             let cur = self.host.client_profile();
-            if cur.cols != cols || cur.rows != rows {
+            if profile_cols(cur) != cols || profile_rows(cur) != rows {
                 self.handle_resize(cols, rows);
                 return true;
             }
@@ -1254,7 +1293,11 @@ impl<H: FyreHost> FyreEngine<H> {
     }
 
     /// Resolves and opens an external deep-link URI on `tab_id`, emitting `FYRE-NAV-003` on failure.
-    pub fn open_deep_link(&mut self, tab_id: FyreTabId, raw_url: &str) -> Result<String, FyreDiagnostic> {
+    pub fn open_deep_link(
+        &mut self,
+        tab_id: FyreTabId,
+        raw_url: &str,
+    ) -> Result<String, FyreDiagnostic> {
         match self.deep_link_router.resolve(raw_url) {
             Ok(matched) => {
                 self.navigate(tab_id, &matched.route);
@@ -1313,7 +1356,8 @@ impl<H: FyreHost> FyreEngine<H> {
         let mut created = Vec::new();
         let mut active_mapped: Option<FyreTabId> = None;
         for tab_state in &state.tabs {
-            let initial = (!tab_state.current_url.is_empty()).then_some(tab_state.current_url.as_str());
+            let initial =
+                (!tab_state.current_url.is_empty()).then_some(tab_state.current_url.as_str());
             let new_id = self.create_tab(initial);
             if let Some(session) = self.sessions.get_mut(&new_id) {
                 session.scroll_offset = tab_state.scroll_offset;
@@ -1351,19 +1395,30 @@ impl<H: FyreHost> FyreEngine<H> {
         (state, reloaded)
     }
 
-    /// Starts the local HTTP/JSON-RPC [`FyreDevToolsServer`] backed by `crane_mock_host_start_devtools`.
-    pub fn start_devtools(&mut self, options: &FyreDevToolsOptions) -> Result<FyreDevToolsInfo, FyreDiagnostic> {
+    /// Starts the debug-only hardened loopback HTTP/JSON-RPC/MCP [`FyreDevToolsServer`] backed by
+    /// `crane_mock_host_start_devtools`. Completely stripped from Release binaries.
+    #[cfg(all(debug_assertions, not(doctest)))]
+    pub fn start_devtools(
+        &mut self,
+        options: &FyreDevToolsOptions,
+    ) -> Result<FyreDevToolsInfo, FyreDiagnostic> {
+        let manifest = self.build_dialect_manifest();
+        let manifest_json = LocalVmlMockHost::dialect_manifest_to_json(&manifest)
+            .unwrap_or_else(|| "{}".to_owned());
+        // Validate loopback binding and start hardened server BEFORE advertising to host.
         let host_info = self.host.start_devtools(options).map_err(|msg| {
             let diag = FyreDiagnostic::error(diag_codes::DEVTOOLS_ERROR, msg);
             self.diagnostic_log.record(diag.clone());
             diag
         })?;
-        let manifest = self.build_dialect_manifest();
-        let manifest_json = LocalVmlMockHost::dialect_manifest_to_json(&manifest)
-            .unwrap_or_else(|| "{}".to_owned());
-        let server = FyreDevToolsServer::start(options, host_info, manifest_json).inspect_err(|d| {
-            self.diagnostic_log.record(d.clone());
-        })?;
+        let server = match FyreDevToolsServer::start(options, host_info, manifest_json) {
+            Ok(srv) => srv,
+            Err(diag) => {
+                self.host.stop_devtools();
+                self.diagnostic_log.record(diag.clone());
+                return Err(diag);
+            }
+        };
         let info = server.info().clone();
         self.devtools_highlight_version = 0;
         self.devtools = Some(server);
@@ -1371,7 +1426,8 @@ impl<H: FyreHost> FyreEngine<H> {
         Ok(info)
     }
 
-    /// Stops [`FyreDevToolsServer`] and calls `crane_mock_host_stop_devtools`.
+    /// Stops [`FyreDevToolsServer`] and calls `crane_mock_host_stop_devtools` (Debug only).
+    #[cfg(all(debug_assertions, not(doctest)))]
     pub fn stop_devtools(&mut self) {
         if let Some(mut srv) = self.devtools.take() {
             srv.stop();
@@ -1379,15 +1435,16 @@ impl<H: FyreHost> FyreEngine<H> {
         self.host.stop_devtools();
     }
 
-    /// Returns active [`FyreDevToolsServer`] handle, if running.
+    /// Returns active [`FyreDevToolsServer`] handle, if running (Debug only).
+    #[cfg(all(debug_assertions, not(doctest)))]
     #[must_use]
     pub fn devtools_server(&self) -> Option<&FyreDevToolsServer> {
         self.devtools.as_ref()
     }
 
     /// Syncs the active session's DOM, diagnostics, and geometry into [`FyreDevToolsServer`]
-    /// and pulls any remotely requested `NodeHighlightOverlay` target (including `null` clear)
-    /// back into the session.
+    /// and pulls any remotely requested `NodeHighlightOverlay` target back into the session (Debug only).
+    #[cfg(all(debug_assertions, not(doctest)))]
     pub fn sync_devtools_snapshot(&mut self) {
         let Some(ref server) = self.devtools else {
             return;
@@ -1430,45 +1487,43 @@ impl<H: FyreHost> FyreEngine<H> {
         }
     }
 
-    /// Dispatches a `$binding` attribute mutation with immediate local optimistic store update.
-    pub fn dispatch_binding_mutation(
+    /// Dispatches a strictly unidirectional `FyreInputEvent::EditControl` (`tag = 1`) with an
+    /// automatically allocated monotonic `edit_revision`, updating local [`FyreTextDraftState`]
+    /// for text controls while NEVER mutating DOM attributes locally (`SPEC.md` §4.4.5).
+    pub fn dispatch_edit_control(
         &mut self,
         tab_id: FyreTabId,
         node_id: FyreNodeId,
-        attr_name: impl Into<String>,
-        value: Option<String>,
-        event_name: impl Into<String>,
-        detail_json: Option<String>,
-    ) {
-        let name = attr_name.into();
-        let ev_name = event_name.into();
-        if let Some(session) = self.sessions.get_mut(&tab_id) {
+        state: FyreControlState,
+    ) -> u64 {
+        let edit_revision = if let Some(session) = self.sessions.get_mut(&tab_id) {
             if session.is_frozen_snapshot() {
                 let diag = FyreDiagnostic::info(
-                    diag_codes::EVT_DISPATCH,
-                    "Suppressed $binding mutation while viewing a frozen back-stack snapshot.",
+                    diag_codes::EVT_SUPPRESSED,
+                    "Suppressed control edit while viewing a frozen back-stack snapshot.",
                 )
                 .with_node(node_id);
                 session.diagnostic_log.record(diag.clone());
                 self.diagnostic_log.record(diag);
-                return;
+                return 0;
             }
-            // Local optimistic update before host round-trip!
-            session
-                .store
-                .apply_local_attribute_mutation(node_id, &name, value.as_deref());
-        }
-        self.host.dispatch_input(
+            if let FyreControlState::Text { ref value, selection_start, selection_end } = state {
+                let draft = session.text_drafts.entry(node_id).or_default();
+                let rev = draft.record_local_edit(value.clone(), selection_start, selection_end);
+                session.next_edit_revision = session.next_edit_revision.max(rev);
+                rev
+            } else {
+                session.next_edit_revision()
+            }
+        } else {
+            1
+        };
+
+        self.dispatch_input(
             tab_id,
-            FyreInputEvent::AttributeMutation {
-                node_id,
-                name,
-                value,
-                event_name: ev_name,
-                detail_json,
-            },
+            FyreInputEvent::EditControl { node_id, state, edit_revision },
         );
-        self.poll_events();
+        edit_revision
     }
 
     /// Updates live pointer hover state (`MouseEventKind::Moved`), toggling `:hover` and
@@ -1531,15 +1586,15 @@ impl<H: FyreHost> FyreEngine<H> {
         self.poll_events();
     }
 
-    /// Dispatches a user input event into `tab_id`, suppressing inputs while viewing a frozen
-    /// snapshot, handling `<Link href>`, lifecycle actions, and `$binding` optimistic updates,
-    /// then polling host events.
+    /// Dispatches a strictly unidirectional user input event (`tags 0..=6`) into `tab_id`,
+    /// suppressing inputs while viewing a frozen snapshot, validating `<Link href>` via
+    /// [`fyre_bridge::sanitize_url`], and handling lifecycle actions cleanly.
     pub fn dispatch_input(&mut self, tab_id: FyreTabId, event: FyreInputEvent) {
         if let Some(session) = self.sessions.get_mut(&tab_id)
             && session.is_frozen_snapshot()
         {
             let diag = FyreDiagnostic::info(
-                diag_codes::EVT_DISPATCH,
+                diag_codes::EVT_SUPPRESSED,
                 "Suppressed interactive input event while viewing a frozen back-stack snapshot.",
             );
             session.diagnostic_log.record(diag.clone());
@@ -1559,7 +1614,7 @@ impl<H: FyreHost> FyreEngine<H> {
                 if node.tag == "Link"
                     && let Some(href) = node.attr("href")
                 {
-                    return Some(LocalActivation::Navigate(href.to_owned()));
+                    return Some(LocalActivation::Navigate(href.to_owned(), *node_id));
                 }
                 None
             });
@@ -1570,69 +1625,27 @@ impl<H: FyreHost> FyreEngine<H> {
                         self.trigger_lifecycle_action(tab_id, &action);
                         return;
                     }
-                    LocalActivation::Navigate(href) => {
-                        self.navigate(tab_id, &href);
+                    LocalActivation::Navigate(href, nid) => {
+                        match sanitize_url(&href, UrlContext::Link) {
+                            Ok(safe_href) => {
+                                self.navigate(tab_id, &safe_href);
+                            }
+                            Err(err) => {
+                                let diag = err.to_diagnostic(&href).with_node(nid);
+                                self.diagnostic_log.record(diag.clone());
+                                if let Some(session) = self.sessions.get_mut(&tab_id) {
+                                    session.diagnostic_log.record(diag.clone());
+                                    session.store.push_diagnostic(diag);
+                                }
+                            }
+                        }
                         return;
                     }
                 }
             }
         }
 
-        // Local optimistic update for `$binding` (`$value` / `$checked` / `$selected` or explicit AttributeMutation).
-        if let FyreInputEvent::AttributeMutation { node_id, name, value, .. } = &event
-            && let Some(session) = self.sessions.get_mut(&tab_id)
-        {
-            session
-                .store
-                .apply_local_attribute_mutation(*node_id, name, value.as_deref());
-        } else if let FyreInputEvent::EditControl { node_id, state } = &event {
-            let binding_emit = self.sessions.get_mut(&tab_id).and_then(|session| {
-                let node = session.store.node(*node_id)?;
-                let (attr_name, val_str) = match state {
-                    fyre_bridge::FyreControlState::Text(s)
-                    | fyre_bridge::FyreControlState::TextWithSelection { value: s, .. }
-                        if node.binding_attr("value").is_some() =>
-                    {
-                        ("value", s.clone())
-                    }
-                    fyre_bridge::FyreControlState::Bool(b)
-                        if node.binding_attr("checked").is_some() =>
-                    {
-                        ("checked", if *b { "true" } else { "false" }.to_owned())
-                    }
-                    fyre_bridge::FyreControlState::Number(n)
-                    | fyre_bridge::FyreControlState::NumberWithBounds { value: n, .. }
-                        if node.binding_attr("value").is_some() =>
-                    {
-                        ("value", n.to_string())
-                    }
-                    fyre_bridge::FyreControlState::Selection(s)
-                        if node.binding_attr("selected").is_some() =>
-                    {
-                        ("selected", s.clone())
-                    }
-                    _ => return None,
-                };
-                session
-                    .store
-                    .apply_local_attribute_mutation(*node_id, attr_name, Some(&val_str));
-                Some((attr_name.to_owned(), val_str))
-            });
-            if let Some((attr_name, val_str)) = binding_emit {
-                self.host.dispatch_input(
-                    tab_id,
-                    FyreInputEvent::AttributeMutation {
-                        node_id: *node_id,
-                        name: attr_name,
-                        value: Some(val_str),
-                        event_name: "input".to_owned(),
-                        detail_json: None,
-                    },
-                );
-            }
-        }
-
-        if let FyreInputEvent::FocusChanged { node_id } = &event
+        if let FyreInputEvent::Focus { node_id } = &event
             && let Some(session) = self.sessions.get_mut(&tab_id)
         {
             session.focused_node = *node_id;
@@ -1659,8 +1672,8 @@ impl<H: FyreHost> FyreEngine<H> {
     /// triggering reactive VSS `@media` re-evaluation across every open tab.
     pub fn sync_client_profile(&mut self, profile: FyreClientProfile) {
         let vp = FyreViewportMetrics {
-            width: f64::from(profile.cols),
-            height: f64::from(profile.rows),
+            width: f64::from(profile_cols(&profile)),
+            height: f64::from(profile_rows(&profile)),
             scale_factor: 1.0,
             refresh_rate_hz: 60.0,
         };
@@ -1668,14 +1681,16 @@ impl<H: FyreHost> FyreEngine<H> {
             session.client_profile = profile.clone();
             session.geometry.update_viewport(vp);
         }
-        self.host.sync_client_profile(profile);
+        self.host.set_client_profile(profile);
         self.poll_events();
     }
 
     /// Polls all queued [`FyreHostEvent`]s from the host channel without blocking.
-    /// Automatically requests a resync (`host.request_resync`) on any commit sequence gap (`FYRE-BRIDGE-001`).
+    /// Automatically requests a resync (`host.request_resync`) on any commit sequence gap or
+    /// atomic batch rollback (`FYRE-BRIDGE-001`).
     pub fn poll_events(&mut self) -> usize {
         let mut processed = 0usize;
+        let mut saw_lifecycle_or_nav = false;
         let mut resync_tabs: Vec<FyreTabId> = Vec::new();
         while let Ok(event) = self.event_rx.try_recv() {
             match &event {
@@ -1696,7 +1711,25 @@ impl<H: FyreHost> FyreEngine<H> {
                         session.apply_host_event(event);
                     }
                 }
+                FyreHostEvent::FontFace { tab_id, .. } => {
+                    let target = if *tab_id == FyreTabId(0) {
+                        self.active_tab
+                    } else {
+                        Some(*tab_id)
+                    };
+                    if let Some(tid) = target
+                        && let Some(session) = self.sessions.get_mut(&tid)
+                    {
+                        session.apply_host_event(event);
+                    }
+                }
                 _ => {
+                    if matches!(
+                        event,
+                        FyreHostEvent::Navigation(_) | FyreHostEvent::LifecycleTemplateChanged { .. }
+                    ) {
+                        saw_lifecycle_or_nav = true;
+                    }
                     let tab_id = match &event {
                         FyreHostEvent::Commit(c) => c.tab_id,
                         FyreHostEvent::Navigation(
@@ -1707,9 +1740,9 @@ impl<H: FyreHost> FyreEngine<H> {
                         | FyreHostEvent::ConnectionChanged { tab_id, .. }
                         | FyreHostEvent::LifecycleTemplateChanged { tab_id, .. } => *tab_id,
                         FyreHostEvent::DialogRequested(req) => req.tab_id,
-                        FyreHostEvent::Console(_) | FyreHostEvent::Diagnostic { .. } => {
-                            unreachable!()
-                        }
+                        FyreHostEvent::Console(_)
+                        | FyreHostEvent::Diagnostic { .. }
+                        | FyreHostEvent::FontFace { .. } => unreachable!(),
                     };
 
                     if let Some(session) = self.sessions.get_mut(&tab_id) {
@@ -1723,10 +1756,34 @@ impl<H: FyreHost> FyreEngine<H> {
             processed += 1;
         }
 
-        if processed > 0 {
+        // Only clone lifecycle templates when navigation or lifecycle events actually arrived
+        // (avoids per-poll deep cloning on every Commit/Input/Hover event).
+        if saw_lifecycle_or_nav {
             let store_snapshot = self.host.lifecycle_templates().clone();
             for session in self.sessions.values_mut() {
                 session.lifecycle_store = store_snapshot.clone();
+                // For relative path-only routes sharing the exact same canonical origin (e.g.
+                // `"/base"` -> `"/fail503"` both on `"local"`), promote BuiltIn fallback to the
+                // current document's same-origin LiveHead/PersistedHead template without ever
+                // leaking across distinct `scheme://host:port` origins.
+                if let Some((ref tpl, FyreLifecycleTemplateTier::BuiltIn)) =
+                    session.active_lifecycle
+                {
+                    let failed_url = session.last_failed_url.as_deref().unwrap_or("");
+                    if let Some(ref committed_url) = session.last_committed_url {
+                        let same_origin = FyreLifecycleTemplateStore::origin_from_url(failed_url)
+                            == FyreLifecycleTemplateStore::origin_from_url(committed_url);
+                        if same_origin
+                            && !committed_url.is_empty()
+                            && let Some((resolved, tier)) = session
+                                .lifecycle_store
+                                .resolve_for_origin(committed_url, tpl.kind)
+                            && tier != FyreLifecycleTemplateTier::BuiltIn
+                        {
+                            session.active_lifecycle = Some((resolved.clone(), tier));
+                        }
+                    }
+                }
             }
         }
 
@@ -1740,7 +1797,6 @@ impl<H: FyreHost> FyreEngine<H> {
             for tid in resync_tabs {
                 self.host.request_resync(tid);
             }
-            // Drain any synchronous resync commits emitted by request_resync.
             while let Ok(event) = self.event_rx.try_recv() {
                 if let FyreHostEvent::Commit(ref c) = event
                     && let Some(session) = self.sessions.get_mut(&c.tab_id)
@@ -1750,6 +1806,7 @@ impl<H: FyreHost> FyreEngine<H> {
                 }
             }
         }
+        #[cfg(all(debug_assertions, not(doctest)))]
         if !self.sessions.is_empty() && self.devtools.is_some() {
             self.sync_devtools_snapshot();
         }
@@ -1794,5 +1851,5 @@ impl<H: FyreHost> FyreEngine<H> {
 
 enum LocalActivation {
     Lifecycle(String),
-    Navigate(String),
+    Navigate(String, FyreNodeId),
 }

@@ -1,8 +1,7 @@
 //! Showcase route registry and terminal target presets for the 16-screen Ratatui showcase.
 
-use fyre_bridge::{
-    FYRE_DIALECT, FyreClientProfile, FyreColorDepth, FyreColorScheme, FyreTerminalTarget,
-};
+use fyre_bridge::{FyreClientProfile, FyreColorDepth, FyreColorScheme};
+use fyre_ratatui::FYRE_DIALECT;
 
 /// All 16 interactive screens in the Fyre Ratatui Showcase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,7 +16,7 @@ pub enum ShowcaseRoute {
     Typography,
     /// 05: Buttons, Toggles, Radios & Dialogs.
     Controls,
-    /// 06: Interactive Forms & Two-Way Bindings.
+    /// 06: Interactive Forms & Control State.
     Forms,
     /// 07: Adaptive Layouts, Splits, Grids & Borders.
     Layout,
@@ -94,7 +93,7 @@ impl ShowcaseRoute {
             Self::Vss => "View Style Sheets (VSS 1.0)",
             Self::Typography => "Typography, Markdown & Formats",
             Self::Controls => "Controls, Radios & Dialogs",
-            Self::Forms => "Forms & Two-Way Bindings",
+            Self::Forms => "Forms & Control State",
             Self::Layout => "Adaptive Layouts & Borders",
             Self::Collections => "Lists, Tables & Live Tabs",
             Self::Charts => "Charts & Braille Canvas",
@@ -273,76 +272,68 @@ impl TargetPreset {
     #[must_use]
     pub fn to_profile(self) -> FyreClientProfile {
         match self {
-            Self::Desktop => FyreClientProfile {
-                dialect: FYRE_DIALECT.to_owned(),
-                target: FyreTerminalTarget::Desktop,
-                color_depth: FyreColorDepth::TrueColor,
-                color_scheme: FyreColorScheme::Dark,
-                cols: 120,
-                rows: 36,
-                unicode: true,
-                mouse: true,
-                locale: "en-US".to_owned(),
-                os: std::env::consts::OS.to_owned(),
-                term: "xterm-256color".to_owned(),
-                reduced_motion: false,
-            },
-            Self::Narrow => FyreClientProfile {
-                dialect: FYRE_DIALECT.to_owned(),
-                target: FyreTerminalTarget::Narrow,
-                color_depth: FyreColorDepth::TrueColor,
-                color_scheme: FyreColorScheme::Dark,
-                cols: 64,
-                rows: 22,
-                unicode: true,
-                mouse: true,
-                locale: "en-US".to_owned(),
-                os: std::env::consts::OS.to_owned(),
-                term: "xterm-256color".to_owned(),
-                reduced_motion: false,
-            },
-            Self::Ssh => FyreClientProfile {
-                dialect: FYRE_DIALECT.to_owned(),
-                target: FyreTerminalTarget::Ssh,
-                color_depth: FyreColorDepth::Ansi256,
-                color_scheme: FyreColorScheme::Dark,
-                cols: 100,
-                rows: 32,
-                unicode: true,
-                mouse: false,
-                locale: "en-US".to_owned(),
-                os: "linux".to_owned(),
-                term: "xterm-256color".to_owned(),
-                reduced_motion: false,
-            },
-            Self::Mono => FyreClientProfile {
-                dialect: FYRE_DIALECT.to_owned(),
-                target: FyreTerminalTarget::Dumb,
-                color_depth: FyreColorDepth::Mono,
-                color_scheme: FyreColorScheme::Dark,
-                cols: 80,
-                rows: 24,
-                unicode: false,
-                mouse: false,
-                locale: "en-US".to_owned(),
-                os: "linux".to_owned(),
-                term: "dumb".to_owned(),
-                reduced_motion: true,
-            },
-            Self::Light => FyreClientProfile {
-                dialect: FYRE_DIALECT.to_owned(),
-                target: FyreTerminalTarget::Desktop,
-                color_depth: FyreColorDepth::TrueColor,
-                color_scheme: FyreColorScheme::Light,
-                cols: 120,
-                rows: 36,
-                unicode: true,
-                mouse: true,
-                locale: "en-US".to_owned(),
-                os: std::env::consts::OS.to_owned(),
-                term: "xterm-256color".to_owned(),
-                reduced_motion: false,
-            },
+            Self::Desktop => {
+                let mut profile = FyreClientProfile::terminal(FYRE_DIALECT, 120, 36);
+                profile.color_depth = Some(FyreColorDepth::TrueColor);
+                profile.color_scheme = FyreColorScheme::Dark;
+                profile.unicode = Some(true);
+                profile.mouse = Some(true);
+                profile.reduced_motion = false;
+                profile
+                    .extra_params
+                    .insert("term".to_owned(), "xterm-256color".to_owned());
+                profile
+            }
+            Self::Narrow => {
+                let mut profile = FyreClientProfile::terminal(FYRE_DIALECT, 64, 22);
+                profile.color_depth = Some(FyreColorDepth::TrueColor);
+                profile.color_scheme = FyreColorScheme::Dark;
+                profile.unicode = Some(true);
+                profile.mouse = Some(true);
+                profile.reduced_motion = false;
+                profile
+                    .extra_params
+                    .insert("term".to_owned(), "xterm-256color".to_owned());
+                profile
+            }
+            Self::Ssh => {
+                let mut profile = FyreClientProfile::terminal(FYRE_DIALECT, 100, 32);
+                profile.color_depth = Some(FyreColorDepth::Ansi256);
+                profile.color_scheme = FyreColorScheme::Dark;
+                profile.unicode = Some(true);
+                profile.mouse = Some(false);
+                profile.os = "linux".to_owned();
+                profile.reduced_motion = false;
+                profile
+                    .extra_params
+                    .insert("term".to_owned(), "xterm-256color".to_owned());
+                profile
+            }
+            Self::Mono => {
+                let mut profile = FyreClientProfile::terminal(FYRE_DIALECT, 80, 24);
+                profile.color_depth = Some(FyreColorDepth::Mono);
+                profile.color_scheme = FyreColorScheme::Dark;
+                profile.unicode = Some(false);
+                profile.mouse = Some(false);
+                profile.os = "linux".to_owned();
+                profile.reduced_motion = true;
+                profile
+                    .extra_params
+                    .insert("term".to_owned(), "dumb".to_owned());
+                profile
+            }
+            Self::Light => {
+                let mut profile = FyreClientProfile::terminal(FYRE_DIALECT, 120, 36);
+                profile.color_depth = Some(FyreColorDepth::TrueColor);
+                profile.color_scheme = FyreColorScheme::Light;
+                profile.unicode = Some(true);
+                profile.mouse = Some(true);
+                profile.reduced_motion = false;
+                profile
+                    .extra_params
+                    .insert("term".to_owned(), "xterm-256color".to_owned());
+                profile
+            }
         }
     }
 }

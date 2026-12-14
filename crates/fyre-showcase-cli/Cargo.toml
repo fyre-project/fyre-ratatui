@@ -16,3 +16,6 @@ fyre-ratatui = { workspace = true }
 fyre-showcase-kit = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

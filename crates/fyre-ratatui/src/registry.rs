@@ -1,5 +1,5 @@
 //! Public custom element registry (`FyreElementRegistry`), element metadata
-//! (`FyreElementDescriptor`), native function registry, `DialectManifest` builder,
+//! (`FyreElementDescriptor`), native function registry, 1:1 `DialectManifest` builder,
 //! and centralized attribute sanitizer (`SafeAttributes` -> `FYRE-ATTR-001`).
 
 use std::collections::BTreeMap;
@@ -7,8 +7,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, RwLock};
 
 use fyre_bridge::{
-    FYRE_DIALECT, FyreControlStateSchema, FyreDiagnostic, FyreDialectManifest,
-    FyreElementDefinitionSpec, FyreNodeId, FyreTabId, VML_MEDIA_TYPE, VSS_MEDIA_TYPE, diag_codes,
+    FyreControlStateSchema, FyreDiagnostic, FyreDialectManifest, FyreElementDefinitionSpec,
+    FyreNodeId, FyreTabId, UrlContext, diag_codes, sanitize_url,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -16,8 +16,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
+use crate::capabilities::sanitize_terminal_text;
 use crate::store::{FyreStore, StoredNode};
 use crate::style::RatatuiResolvedStyle;
+use crate::{FYRE_DIALECT, VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
 
 /// Metadata describing a built-in or custom VML element for [`FyreDialectManifest`] export.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -74,6 +76,12 @@ impl FyreElementDescriptor {
     #[must_use]
     pub fn with_events(mut self, events: &[&str]) -> Self {
         self.dispatched_events = events.iter().copied().map(str::to_owned).collect();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_context_modifiers(mut self) -> Self {
+        self.context_specific_modifiers = true;
         self
     }
 
@@ -318,8 +326,8 @@ impl FyreElementRegistry {
             .unwrap_or_default()
     }
 
-    /// Builds a complete [`FyreDialectManifest`] combining built-in Ratatui elements, custom
-    /// widgets, supported modifiers, native functions, and capability IDs.
+    /// Builds a complete [`FyreDialectManifest`] combining all built-in Ratatui elements (1:1
+    /// with the renderer), custom widgets, supported modifiers, native functions, and capabilities.
     #[must_use]
     pub fn build_dialect_manifest(
         &self,
@@ -348,7 +356,9 @@ fn render_isolated_fault_box(tag: &str, reason: &str, area: Rect, buf: &mut Buff
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let msg = format!("[! <{tag}> fault: {reason}]");
+    let safe_tag = sanitize_terminal_text(tag);
+    let safe_reason = sanitize_terminal_text(reason);
+    let msg = format!("[! <{safe_tag}> fault: {safe_reason}]");
     Paragraph::new(Line::from(Span::styled(
         msg,
         Style::default()
@@ -358,57 +368,173 @@ fn render_isolated_fault_box(tag: &str, reason: &str, area: Rect, buf: &mut Buff
     .render(Rect::new(area.x, area.y, area.width, 1), buf);
 }
 
-/// Built-in Ratatui element specs advertised in the boot-time [`FyreDialectManifest`].
+/// Complete 1:1 list of built-in non-envelope Ratatui element specs advertised in the boot-time
+/// [`FyreDialectManifest`], matching EVERY UI element rendered by [`crate::renderer`] with
+/// ZERO ghost tags and ZERO reserved lowercase envelope tags (`SPEC.md` §10.2).
 #[must_use]
 pub fn builtin_element_specs() -> Vec<FyreElementDefinitionSpec> {
     vec![
+        // ---- Layouts & containers (16) ----
         FyreElementDescriptor::new("VStack")
-            .with_observed_attributes(&["gap", "padding", "align", "style"])
+            .with_observed_attributes(&["gap", "padding", "align", "border", "title", "style"])
             .with_aria_role("group")
+            .to_spec(),
+        FyreElementDescriptor::new("Column")
+            .with_observed_attributes(&["gap", "padding", "align", "border", "title", "style"])
+            .with_aria_role("group")
+            .to_spec(),
+        FyreElementDescriptor::new("LazyVStack")
+            .with_observed_attributes(&["gap", "itemHeight", "item-height", "padding", "border", "title", "style"])
+            .with_aria_role("list")
             .to_spec(),
         FyreElementDescriptor::new("HStack")
-            .with_observed_attributes(&["gap", "padding", "align", "style"])
+            .with_observed_attributes(&["gap", "padding", "align", "border", "title", "style"])
             .with_aria_role("group")
             .to_spec(),
+        FyreElementDescriptor::new("Row")
+            .with_observed_attributes(&["gap", "padding", "header", "selected", "value", "style"])
+            .with_aria_role("row")
+            .to_spec(),
         FyreElementDescriptor::new("ZStack")
-            .with_observed_attributes(&["padding", "style"])
+            .with_observed_attributes(&["padding", "border", "title", "style"])
+            .with_aria_role("group")
+            .to_spec(),
+        FyreElementDescriptor::new("Overlay")
+            .with_observed_attributes(&["padding", "border", "title", "style"])
             .with_aria_role("group")
             .to_spec(),
         FyreElementDescriptor::new("Grid")
-            .with_observed_attributes(&["columns", "gap", "style"])
+            .with_observed_attributes(&["columns", "gap", "padding", "border", "title", "style"])
             .with_aria_role("grid")
             .to_spec(),
-        FyreElementDescriptor::new("Block")
-            .with_observed_attributes(&["title", "border", "borderType", "padding", "style"])
+        FyreElementDescriptor::new("Spacer")
+            .with_observed_attributes(&["width", "height", "style"])
+            .with_aria_role("presentation")
+            .to_spec(),
+        FyreElementDescriptor::new("Divider")
+            .with_observed_attributes(&["label", "title", "fg", "borderFg", "style"])
+            .with_aria_role("separator")
+            .to_spec(),
+        FyreElementDescriptor::new("Rule")
+            .with_observed_attributes(&["label", "title", "fg", "borderFg", "style"])
+            .with_aria_role("separator")
+            .to_spec(),
+        FyreElementDescriptor::new("ScrollView")
+            .with_observed_attributes(&["gap", "padding", "border", "title", "style"])
             .with_aria_role("region")
             .to_spec(),
+        FyreElementDescriptor::new("Center")
+            .with_observed_attributes(&["padding", "border", "title", "style"])
+            .with_aria_role("group")
+            .to_spec(),
+        FyreElementDescriptor::new("Block")
+            .with_observed_attributes(&["title", "titleAlignment", "border", "borderType", "borderFg", "padding", "gap", "style"])
+            .with_aria_role("region")
+            .to_spec(),
+        FyreElementDescriptor::new("Card")
+            .with_observed_attributes(&["title", "titleAlignment", "border", "borderType", "borderFg", "padding", "gap", "style"])
+            .with_aria_role("region")
+            .to_spec(),
+        FyreElementDescriptor::new("Panel")
+            .with_observed_attributes(&["title", "titleAlignment", "border", "borderType", "borderFg", "padding", "gap", "style"])
+            .with_aria_role("region")
+            .to_spec(),
+        // ---- Typography & Media (13) ----
         FyreElementDescriptor::new("Text")
-            .with_observed_attributes(&["context", "format", "currency", "decimals", "style"])
+            .with_observed_attributes(&["context", "format", "currency", "decimals", "wrap", "align", "style"])
             .with_aria_role("text")
             .to_spec(),
         FyreElementDescriptor::new("Paragraph")
             .with_observed_attributes(&["wrap", "align", "style"])
             .with_aria_role("paragraph")
             .to_spec(),
+        FyreElementDescriptor::new("Span")
+            .with_observed_attributes(&["context", "format", "currency", "decimals", "style"])
+            .with_aria_role("text")
+            .to_spec(),
+        FyreElementDescriptor::new("Line")
+            .with_observed_attributes(&["align", "style"])
+            .with_aria_role("text")
+            .to_spec(),
+        FyreElementDescriptor::new("Markdown")
+            .with_observed_attributes(&["border", "padding", "style"])
+            .with_aria_role("document")
+            .to_spec(),
+        FyreElementDescriptor::new("Badge")
+            .with_observed_attributes(&["variant", "style"])
+            .with_aria_role("status")
+            .to_spec(),
+        FyreElementDescriptor::new("Tag")
+            .with_observed_attributes(&["variant", "style"])
+            .with_aria_role("status")
+            .to_spec(),
+        FyreElementDescriptor::new("StatusBadge")
+            .with_observed_attributes(&["status", "variant", "label", "style"])
+            .with_aria_role("status")
+            .to_spec(),
+        FyreElementDescriptor::new("Code")
+            .with_observed_attributes(&["border", "padding", "style"])
+            .with_aria_role("code")
+            .to_spec(),
+        FyreElementDescriptor::new("Heading")
+            .with_observed_attributes(&["align", "style"])
+            .with_aria_role("heading")
+            .to_spec(),
+        FyreElementDescriptor::new("Label")
+            .with_observed_attributes(&["align", "style"])
+            .with_aria_role("text")
+            .to_spec(),
+        FyreElementDescriptor::new("AsyncImage")
+            .with_observed_attributes(&["src", "alt", "title", "width", "height", "style"])
+            .with_aria_role("img")
+            .to_spec(),
+        FyreElementDescriptor::new("Image")
+            .with_observed_attributes(&["systemName", "system-name", "name", "alt", "label", "style"])
+            .with_aria_role("img")
+            .to_spec(),
+        // ---- Interactive controls (19) ----
         FyreElementDescriptor::new("Button")
             .with_observed_attributes(&["label", "variant", "disabled", "action", "style"])
             .with_aria_role("button")
             .with_events(&["activate", "click"])
             .to_spec(),
-        FyreElementDescriptor::new("Link")
-            .with_observed_attributes(&["href", "label", "disabled", "style"])
-            .with_aria_role("link")
-            .with_events(&["activate", "navigate"])
-            .to_spec(),
         FyreElementDescriptor::new("TextInput")
             .with_observed_attributes(&[
                 "value",
                 "placeholder",
+                "label",
                 "type",
                 "secure",
                 "disabled",
                 "selectionStart",
                 "selectionEnd",
+                "style",
+            ])
+            .with_form_control(FyreControlStateSchema::Text, "textbox")
+            .with_events(&["input", "change", "ime"])
+            .to_spec(),
+        FyreElementDescriptor::new("Input")
+            .with_observed_attributes(&[
+                "value",
+                "placeholder",
+                "label",
+                "type",
+                "secure",
+                "disabled",
+                "style",
+            ])
+            .with_form_control(FyreControlStateSchema::Text, "textbox")
+            .with_events(&["input", "change", "ime"])
+            .to_spec(),
+        FyreElementDescriptor::new("TextField")
+            .with_observed_attributes(&[
+                "value",
+                "placeholder",
+                "label",
+                "type",
+                "secure",
+                "disabled",
+                "style",
             ])
             .with_form_control(FyreControlStateSchema::Text, "textbox")
             .with_events(&["input", "change", "ime"])
@@ -417,99 +543,194 @@ pub fn builtin_element_specs() -> Vec<FyreElementDefinitionSpec> {
             .with_observed_attributes(&[
                 "value",
                 "placeholder",
+                "label",
                 "rows",
                 "disabled",
                 "selectionStart",
                 "selectionEnd",
+                "style",
             ])
             .with_form_control(FyreControlStateSchema::Text, "textbox")
             .with_events(&["input", "change", "ime"])
             .to_spec(),
+        FyreElementDescriptor::new("SearchBar")
+            .with_observed_attributes(&["value", "placeholder", "label", "disabled", "style"])
+            .with_form_control(FyreControlStateSchema::Text, "searchbox")
+            .with_events(&["input", "change", "ime"])
+            .to_spec(),
         FyreElementDescriptor::new("Select")
-            .with_observed_attributes(&["selected", "value", "options", "label", "disabled"])
+            .with_observed_attributes(&["selected", "value", "options", "label", "disabled", "style"])
             .with_form_control(FyreControlStateSchema::Selection, "combobox")
             .with_events(&["change"])
             .to_spec(),
+        FyreElementDescriptor::new("Option")
+            .with_observed_attributes(&["value", "selected", "disabled"])
+            .with_aria_role("option")
+            .to_spec(),
         FyreElementDescriptor::new("Checkbox")
-            .with_observed_attributes(&["checked", "label", "disabled"])
+            .with_observed_attributes(&["checked", "label", "disabled", "style"])
             .with_form_control(FyreControlStateSchema::Checked, "checkbox")
             .with_events(&["change"])
             .to_spec(),
         FyreElementDescriptor::new("Toggle")
-            .with_observed_attributes(&["checked", "isOn", "label", "disabled"])
+            .with_observed_attributes(&["checked", "isOn", "label", "disabled", "style"])
             .with_form_control(FyreControlStateSchema::Checked, "switch")
             .with_events(&["change"])
             .to_spec(),
+        FyreElementDescriptor::new("Switch")
+            .with_observed_attributes(&["checked", "isOn", "label", "disabled", "style"])
+            .with_form_control(FyreControlStateSchema::Checked, "switch")
+            .with_events(&["change"])
+            .to_spec(),
+        FyreElementDescriptor::new("RadioGroup")
+            .with_observed_attributes(&["gap", "padding", "style"])
+            .with_aria_role("radiogroup")
+            .to_spec(),
+        FyreElementDescriptor::new("RadioItem")
+            .with_observed_attributes(&["selected", "checked", "value", "label", "disabled", "style"])
+            .with_aria_role("radio")
+            .with_events(&["activate", "change"])
+            .to_spec(),
         FyreElementDescriptor::new("Slider")
-            .with_observed_attributes(&["value", "min", "max", "step", "label", "disabled"])
+            .with_observed_attributes(&["value", "min", "max", "step", "label", "disabled", "style"])
             .with_form_control(FyreControlStateSchema::Numeric, "slider")
             .with_events(&["input", "change"])
             .to_spec(),
         FyreElementDescriptor::new("Stepper")
-            .with_observed_attributes(&["value", "min", "max", "step", "label", "disabled"])
+            .with_observed_attributes(&["value", "min", "max", "step", "label", "disabled", "style"])
             .with_form_control(FyreControlStateSchema::Numeric, "spinbutton")
             .with_events(&["change"])
             .to_spec(),
         FyreElementDescriptor::new("Tabs")
             .with_observed_attributes(&["selected", "style"])
             .with_form_control(FyreControlStateSchema::Selection, "tablist")
+            .with_context_modifiers()
             .with_events(&["change"])
             .to_spec(),
+        FyreElementDescriptor::new("Tab")
+            .with_observed_attributes(&["value", "label", "active", "style"])
+            .with_aria_role("tab")
+            .with_events(&["activate"])
+            .to_spec(),
+        FyreElementDescriptor::new("Link")
+            .with_observed_attributes(&["href", "label", "disabled", "style"])
+            .with_aria_role("link")
+            .with_events(&["activate", "navigate"])
+            .to_spec(),
+        // ---- Data visualization, indicators & motion (19) ----
         FyreElementDescriptor::new("List")
-            .with_observed_attributes(&["selected", "highlightSymbol", "style"])
+            .with_observed_attributes(&["selected", "highlightSymbol", "title", "border", "style"])
             .with_aria_role("list")
+            .with_context_modifiers()
+            .to_spec(),
+        FyreElementDescriptor::new("ListItem")
+            .with_observed_attributes(&["value", "selected", "style"])
+            .with_aria_role("listitem")
+            .with_events(&["activate"])
             .to_spec(),
         FyreElementDescriptor::new("Table")
-            .with_observed_attributes(&["headers", "selected", "style"])
+            .with_observed_attributes(&["headers", "widths", "selected", "highlightSymbol", "title", "border", "style"])
             .with_aria_role("table")
+            .with_context_modifiers()
+            .to_spec(),
+        FyreElementDescriptor::new("Cell")
+            .with_observed_attributes(&["style"])
+            .with_aria_role("cell")
             .to_spec(),
         FyreElementDescriptor::new("Gauge")
-            .with_observed_attributes(&["ratio", "percent", "value", "label", "style"])
+            .with_observed_attributes(&["ratio", "percent", "value", "max", "label", "style"])
             .with_aria_role("progressbar")
+            .with_context_modifiers()
             .to_spec(),
         FyreElementDescriptor::new("LineGauge")
-            .with_observed_attributes(&["ratio", "percent", "value", "label", "style"])
+            .with_observed_attributes(&["ratio", "percent", "value", "max", "label", "style"])
             .with_aria_role("progressbar")
+            .with_context_modifiers()
             .to_spec(),
         FyreElementDescriptor::new("ProgressBar")
-            .with_observed_attributes(&["value", "ratio", "max", "indeterminate", "label", "style"])
+            .with_observed_attributes(&["value", "ratio", "percent", "max", "indeterminate", "label", "style"])
             .with_aria_role("progressbar")
+            .with_context_modifiers()
             .to_spec(),
-        FyreElementDescriptor::new("StatusBadge")
-            .with_observed_attributes(&["status", "label", "style"])
-            .with_aria_role("status")
-            .to_spec(),
-        FyreElementDescriptor::new("AsyncImage")
-            .with_observed_attributes(&["src", "alt", "width", "height", "style"])
-            .with_aria_role("img")
-            .to_spec(),
-        FyreElementDescriptor::new("Image")
-            .with_observed_attributes(&["systemName", "alt", "label", "style"])
-            .with_aria_role("img")
+        FyreElementDescriptor::new("ProgressView")
+            .with_observed_attributes(&["value", "ratio", "percent", "max", "indeterminate", "label", "style"])
+            .with_aria_role("progressbar")
+            .with_context_modifiers()
             .to_spec(),
         FyreElementDescriptor::new("Sparkline")
-            .with_observed_attributes(&["data", "max", "style"])
+            .with_observed_attributes(&["data", "max", "title", "style"])
             .with_aria_role("img")
+            .with_context_modifiers()
             .to_spec(),
         FyreElementDescriptor::new("BarChart")
-            .with_observed_attributes(&["data", "barWidth", "style"])
+            .with_observed_attributes(&["data", "barWidth", "barGap", "title", "style"])
             .with_aria_role("img")
+            .with_context_modifiers()
+            .to_spec(),
+        FyreElementDescriptor::new("Bar")
+            .with_observed_attributes(&["label", "value", "color"])
+            .with_aria_role("graphics-symbol")
             .to_spec(),
         FyreElementDescriptor::new("Canvas")
-            .with_observed_attributes(&["xBounds", "yBounds", "marker", "style"])
+            .with_observed_attributes(&["xBounds", "yBounds", "marker", "title", "style"])
             .with_aria_role("img")
             .to_spec(),
+        FyreElementDescriptor::new("CanvasLine")
+            .with_observed_attributes(&["x1", "y1", "x2", "y2", "color"])
+            .with_aria_role("graphics-symbol")
+            .to_spec(),
+        FyreElementDescriptor::new("CanvasRect")
+            .with_observed_attributes(&["x", "y", "width", "height", "color"])
+            .with_aria_role("graphics-symbol")
+            .to_spec(),
+        FyreElementDescriptor::new("CanvasCircle")
+            .with_observed_attributes(&["x", "y", "radius", "color"])
+            .with_aria_role("graphics-symbol")
+            .to_spec(),
+        FyreElementDescriptor::new("CanvasWave")
+            .with_observed_attributes(&["amplitude", "frequency", "phase", "animate", "color"])
+            .with_aria_role("graphics-symbol")
+            .to_spec(),
+        FyreElementDescriptor::new("CanvasOrbit")
+            .with_observed_attributes(&["cx", "cy", "rx", "ry", "animate", "color"])
+            .with_aria_role("graphics-symbol")
+            .to_spec(),
+        FyreElementDescriptor::new("Spinner")
+            .with_observed_attributes(&["label", "style"])
+            .with_aria_role("status")
+            .to_spec(),
+        FyreElementDescriptor::new("PhaseAnimator")
+            .with_observed_attributes(&["phases", "speed", "label", "style"])
+            .with_aria_role("status")
+            .to_spec(),
+        FyreElementDescriptor::new("AnimatedCounter")
+            .with_observed_attributes(&["value", "rate", "prefix", "suffix", "style"])
+            .with_aria_role("status")
+            .to_spec(),
+        // ---- Overlays & presentations (5) ----
         FyreElementDescriptor::new("Modal")
-            .with_observed_attributes(&["open", "title", "style"])
+            .with_observed_attributes(&["open", "title", "gap", "style"])
             .with_aria_role("dialog")
+            .with_events(&["dismiss"])
+            .to_spec(),
+        FyreElementDescriptor::new("Popup")
+            .with_observed_attributes(&["open", "title", "gap", "style"])
+            .with_aria_role("dialog")
+            .with_events(&["dismiss"])
             .to_spec(),
         FyreElementDescriptor::new("Sheet")
-            .with_observed_attributes(&["open", "title", "detent", "style"])
+            .with_observed_attributes(&["open", "title", "detent", "gap", "style"])
             .with_aria_role("dialog")
+            .with_events(&["dismiss"])
             .to_spec(),
         FyreElementDescriptor::new("FullScreenCover")
-            .with_observed_attributes(&["open", "title", "style"])
+            .with_observed_attributes(&["open", "title", "gap", "style"])
             .with_aria_role("dialog")
+            .with_events(&["dismiss"])
+            .to_spec(),
+        FyreElementDescriptor::new("Clear")
+            .with_observed_attributes(&["style"])
+            .with_aria_role("presentation")
             .to_spec(),
     ]
 }
@@ -519,7 +740,8 @@ pub fn builtin_element_specs() -> Vec<FyreElementDefinitionSpec> {
 // ============================================================================
 
 /// Centralized VML attribute sanitizer guarding against NaN, Infinity, negative dimensions,
-/// out-of-range numbers, and unsafe URL schemes, emitting `FYRE-ATTR-001` diagnostics.
+/// out-of-range numbers, and unsafe URL schemes via [`fyre_bridge::sanitize_url`], emitting
+/// `FYRE-ATTR-001` diagnostics.
 pub struct SafeAttributes;
 
 impl SafeAttributes {
@@ -677,7 +899,54 @@ impl SafeAttributes {
         }
     }
 
-    /// Sanitizes a URL attribute, blocking `javascript:`, `vbscript:`, `file:`, and control characters (`FYRE-ATTR-001`).
+    /// Validates a URL attribute for an explicit [`UrlContext`] via [`fyre_bridge::sanitize_url`],
+    /// emitting `FYRE-ATTR-001` on any rejected scheme, control char, CRLF, traversal, or userinfo.
+    #[must_use]
+    pub fn safe_url_for_context<'a>(
+        node: &'a StoredNode,
+        name: &str,
+        context: UrlContext,
+        diagnostics: &mut Vec<FyreDiagnostic>,
+    ) -> Option<&'a str> {
+        let raw = node.attr(name)?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        // Reject raw C0/DEL/C1 control characters unconditionally.
+        if raw.chars().any(|c| {
+            let cp = c as u32;
+            cp < 0x20 || cp == 0x7F || (0x80..=0x9F).contains(&cp)
+        }) {
+            diagnostics.push(
+                FyreDiagnostic::warning(
+                    diag_codes::ATTR_SANITIZED,
+                    format!(
+                        "Rejected URL attribute {name} containing control characters on <{}>.",
+                        node.tag
+                    ),
+                )
+                .with_node(node.id),
+            );
+            return None;
+        }
+
+        // Explicitly permit internal procedural sample images (`fyre://sample/<alnum>`) and
+        // `data:image/fyre+rgba` in Image context without loosening general `sanitize_url`.
+        if context == UrlContext::Image && is_allowed_internal_image_uri(raw) {
+            return Some(raw);
+        }
+
+        match sanitize_url(raw, context) {
+            Ok(_) => Some(raw),
+            Err(err) => {
+                diagnostics.push(err.to_diagnostic(raw).with_node(node.id));
+                None
+            }
+        }
+    }
+
+    /// Sanitizes a URL attribute via [`fyre_bridge::sanitize_url`] (`UrlContext::Image` when
+    /// `allow_data_scheme` is `true`, else `UrlContext::Link`), emitting `FYRE-ATTR-001` on rejection.
     #[must_use]
     pub fn safe_url<'a>(
         node: &'a StoredNode,
@@ -685,35 +954,32 @@ impl SafeAttributes {
         allow_data_scheme: bool,
         diagnostics: &mut Vec<FyreDiagnostic>,
     ) -> Option<&'a str> {
-        let raw = node.attr(name)?.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
-            diagnostics.push(
-                FyreDiagnostic::warning(
-                    diag_codes::ATTR_SANITIZED,
-                    format!("Rejected URL attribute {name} containing control characters on <{}>.", node.tag),
-                )
-                .with_node(node.id),
-            );
-            return None;
-        }
-        let lower = raw.to_ascii_lowercase();
-        let blocked = lower.starts_with("javascript:")
-            || lower.starts_with("vbscript:")
-            || lower.starts_with("file:")
-            || (!allow_data_scheme && lower.starts_with("data:"));
-        if blocked {
-            diagnostics.push(
-                FyreDiagnostic::warning(
-                    diag_codes::ATTR_SANITIZED,
-                    format!("Blocked unsafe URL scheme in {name}=\"{raw}\" on <{}>.", node.tag),
-                )
-                .with_node(node.id),
-            );
-            return None;
-        }
-        Some(raw)
+        let ctx = if allow_data_scheme {
+            UrlContext::Image
+        } else {
+            UrlContext::Link
+        };
+        Self::safe_url_for_context(node, name, ctx, diagnostics)
     }
+}
+
+/// Returns `true` for safe internal procedural Ratatui image URIs (`fyre://sample/<name>` or
+/// `data:image/fyre+rgba;base64,...`) with zero control characters or path traversal.
+pub(crate) fn is_allowed_internal_image_uri(raw: &str) -> bool {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) || raw.contains('\\') {
+        return false;
+    }
+    if let Some(sample) = raw.strip_prefix("fyre://sample/") {
+        return !sample.is_empty()
+            && sample
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    }
+    if let Some(rest) = raw.strip_prefix("data:")
+        && let Some((meta, _)) = rest.split_once(',')
+    {
+        let mime = meta.split(';').next().unwrap_or("").trim();
+        return mime.eq_ignore_ascii_case("image/fyre+rgba");
+    }
+    false
 }

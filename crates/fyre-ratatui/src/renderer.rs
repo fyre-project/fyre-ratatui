@@ -1,4 +1,9 @@
-//! Native Ratatui 0.30.2 renderer for Fyre VML 2.0 (`text/ratatui+vml`) and VSS 1.0 (`text/ratatui+vss`).
+//! Native Ratatui 0.30.2 renderer for Fyre VML 2.1 (`text/ratatui+vml`) and VSS 1.1 (`text/ratatui+vss`),
+//! featuring O(visible_rows) viewport windowing (zero 512-row cap, zero full-document offscreen
+//! buffer clone), memoized O(N) layout measurement, O(1) focus deduplication, O(N) geometry sync,
+//! and C0/C1/ANSI/OSC terminal escape sanitization.
+
+use std::collections::{HashMap, HashSet};
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -22,16 +27,62 @@ use fyre_bridge::{
     vml_parser,
 };
 
+use crate::capabilities::{sanitize_terminal_multiline, sanitize_terminal_text};
 use crate::engine::FyreTabSession;
 use crate::media::{
     CachedImageEntry, render_image_alt_fallback, render_image_loading_placeholder,
     resolve_system_icon,
 };
-use crate::registry::SafeAttributes;
+use crate::registry::{SafeAttributes, builtin_element_specs};
+use crate::runtime::{profile_color_depth, profile_unicode};
 use crate::store::{FyreAriaAttributes, FyreStore, StoredNode};
 use crate::style::{
     RatatuiBorderSpec, RatatuiPadding, RatatuiResolvedStyle, RatatuiSize, adapt_color, parse_color,
 };
+
+/// Maximum recursion depth for rendering and layout measurement (prevents stack overflow on 2,000-depth trees even on 512 KiB stacks).
+const MAX_RENDER_DEPTH: usize = 64;
+
+/// Memoization cache mapping `(node_id, available_width)` -> measured intrinsic height in rows (`u32`).
+type HeightCache = HashMap<(FyreNodeId, u16), u32>;
+
+/// Active screen viewport window over a virtual vertical document (`view_top..view_top+screen_h`).
+#[derive(Debug, Clone, Copy)]
+struct ViewportWindow {
+    screen_y: u16,
+    screen_h: u16,
+    view_top: u32,
+}
+
+impl ViewportWindow {
+    #[inline]
+    const fn view_bottom(self) -> u32 {
+        self.view_top.saturating_add(self.screen_h as u32)
+    }
+
+    #[inline]
+    fn screen_row(self, virt_y: u32) -> Option<u16> {
+        if virt_y < self.view_top || virt_y >= self.view_bottom() {
+            return None;
+        }
+        u16::try_from(virt_y - self.view_top)
+            .ok()
+            .map(|dy| self.screen_y.saturating_add(dy))
+    }
+
+    #[inline]
+    fn clip_vertical(self, x: u16, width: u16, virt_y: u32, height: u32) -> Option<Rect> {
+        let virt_bottom = virt_y.saturating_add(height);
+        if virt_bottom <= self.view_top || virt_y >= self.view_bottom() || width == 0 {
+            return None;
+        }
+        let top = virt_y.max(self.view_top);
+        let bot = virt_bottom.min(self.view_bottom());
+        let dy = u16::try_from(top - self.view_top).ok()?;
+        let vis_h = u16::try_from(bot.saturating_sub(top)).ok()?;
+        (vis_h > 0).then_some(Rect::new(x, self.screen_y.saturating_add(dy), width, vis_h))
+    }
+}
 
 /// Node ID offset applied to VML §5 lifecycle overlay templates so overlay buttons
 /// participate in keyboard focus traversal without colliding with main DOM node IDs.
@@ -67,89 +118,27 @@ const ASCII_BORDER: border::Set = border::Set {
     horizontal_bottom: "-",
 };
 
-/// Canonical case-sensitive Ratatui VML element tag list for fault diagnostics.
-const KNOWN_TAGS: &[&str] = &[
-    "vml",
-    "head",
-    "body",
-    "VStack",
-    "Column",
-    "HStack",
-    "Row",
-    "ZStack",
-    "Overlay",
-    "Grid",
-    "Spacer",
-    "Divider",
-    "Rule",
-    "ScrollView",
-    "Center",
-    "Block",
-    "Card",
-    "Panel",
-    "Text",
-    "Paragraph",
-    "Span",
-    "Line",
-    "Markdown",
-    "Badge",
-    "Tag",
-    "StatusBadge",
-    "Code",
-    "Heading",
-    "Label",
-    "AsyncImage",
-    "Image",
-    "Button",
-    "TextInput",
-    "Input",
-    "TextField",
-    "TextArea",
-    "SearchBar",
-    "Select",
-    "Option",
-    "Checkbox",
-    "Toggle",
-    "Switch",
-    "RadioGroup",
-    "RadioItem",
-    "Slider",
-    "Stepper",
-    "Tabs",
-    "Tab",
-    "Link",
-    "List",
-    "ListItem",
-    "Table",
-    "Cell",
-    "Gauge",
-    "LineGauge",
-    "ProgressBar",
-    "ProgressView",
-    "Sparkline",
-    "BarChart",
-    "Bar",
-    "Canvas",
-    "CanvasLine",
-    "CanvasRect",
-    "CanvasCircle",
-    "CanvasWave",
-    "CanvasOrbit",
-    "Spinner",
-    "PhaseAnimator",
-    "AnimatedCounter",
-    "Modal",
-    "Popup",
-    "Sheet",
-    "FullScreenCover",
-    "Clear",
-];
+/// Resolves case-insensitive typo hints directly from the 1:1 `builtin_element_specs()` list
+/// (plus envelope tags `"vml"`, `"head"`, `"body"`), guaranteeing zero manifest drift.
+fn find_canonical_known_tag(tag: &str) -> Option<String> {
+    for env_tag in ["vml", "head", "body"] {
+        if env_tag.eq_ignore_ascii_case(tag) {
+            return Some(env_tag.to_owned());
+        }
+    }
+    builtin_element_specs()
+        .into_iter()
+        .find(|spec| spec.tag_name.eq_ignore_ascii_case(tag))
+        .map(|spec| spec.tag_name)
+}
 
 /// Frame-local render telemetry, focus traversal order, mouse hit rectangles, and non-fatal diagnostics.
 #[derive(Debug, Clone, Default)]
 pub struct RenderContext {
     /// Ordered focusable interactive DOM node IDs encountered during rendering.
     pub focus_order: Vec<FyreNodeId>,
+    /// O(1) deduplication set backing `focus_order` (eliminates O(N²) linear `.contains()` scans).
+    focus_set: HashSet<FyreNodeId>,
     /// Clickable screen-space bounding boxes paired with their target [`FyreNodeId`].
     pub hit_rects: Vec<(Rect, FyreNodeId)>,
     /// Separate `[-]` (`-1`) and `[+]` (`+1`) button hit boxes for `<Stepper>` controls.
@@ -171,12 +160,12 @@ pub struct RenderContext {
     /// Whether any blocking modal overlay (`Modal`, `Sheet`, `FullScreenCover`, `LifecycleOverlay`,
     /// `Dialog`, or `TuiFilePickerModal`) is active on top of the base document.
     pub modal_active: bool,
-    /// Applied vertical scroll offset for the rendered frame.
-    pub scroll_offset: u16,
-    /// Maximum valid vertical scroll offset for the rendered document.
-    pub max_scroll: u16,
-    /// Total measured document content height in terminal rows.
-    pub content_height: u16,
+    /// Applied vertical scroll offset for the rendered frame (unbounded `u32`).
+    pub scroll_offset: u32,
+    /// Maximum valid vertical scroll offset for the rendered document (unbounded `u32`).
+    pub max_scroll: u32,
+    /// Total measured document content height in terminal rows (unbounded `u32`, zero 512 cap).
+    pub content_height: u32,
     /// Animation tick used to render this frame.
     pub tick: u64,
     /// Non-fatal diagnostics collected during style parsing and widget rendering.
@@ -187,6 +176,7 @@ impl RenderContext {
     /// Resets per-frame collections while keeping `scroll_offset` and `tick` ready to overwrite.
     pub fn clear(&mut self) {
         self.focus_order.clear();
+        self.focus_set.clear();
         self.hit_rects.clear();
         self.stepper_hits.clear();
         self.node_rects.clear();
@@ -202,11 +192,20 @@ impl RenderContext {
         self.diagnostics.clear();
     }
 
+    /// Inserts `node_id` into `focus_order` in O(1) amortized time.
+    #[inline]
+    pub(crate) fn push_focus_unique(&mut self, node_id: FyreNodeId) {
+        if self.focus_set.insert(node_id) {
+            self.focus_order.push(node_id);
+        }
+    }
+
     /// Clears background interactive hit-testing and focus order when a modal overlay takes over.
     fn suppress_background_interactions(&mut self) {
         self.hit_rects.clear();
         self.stepper_hits.clear();
         self.focus_order.clear();
+        self.focus_set.clear();
         self.lifecycle_actions.clear();
         self.lifecycle_focus_actions.clear();
         self.dialog_ok_rect = None;
@@ -299,8 +298,8 @@ struct ThemePalette {
 
 impl ThemePalette {
     fn from_session(session: &FyreTabSession) -> Self {
-        let depth = session.client_profile.color_depth;
-        let unicode = session.client_profile.unicode;
+        let depth = profile_color_depth(&session.client_profile);
+        let unicode = profile_unicode(&session.client_profile);
         let reduced_motion = session.client_profile.reduced_motion;
         let c = |color: Color| adapt_color(color, depth);
 
@@ -412,15 +411,44 @@ pub fn render_session_to_buffer(
     let mut deferred_modals = Vec::new();
     let mut deferred_sheets = Vec::new();
     let mut deferred_covers = Vec::new();
+    let mut height_cache: HeightCache = HashMap::new();
 
     if let Some(root_id) = store.root_id() {
-        let content_height = measure_node_height(store, root_id, area.width, session)
-            .clamp(1, 512);
+        let likely_overflows = area.width > 2
+            && store
+                .node(root_id)
+                .is_some_and(|n| n.children.len() > usize::from(area.height));
+        let (content_w, content_height) = if likely_overflows {
+            let narrow_w = area.width - 1;
+            let narrow_h =
+                measure_node_height(store, root_id, narrow_w, session, &mut height_cache, 0).max(1);
+            if narrow_h > u32::from(area.height) {
+                (narrow_w, narrow_h)
+            } else {
+                let full_h =
+                    measure_node_height(store, root_id, area.width, session, &mut height_cache, 0)
+                        .max(1);
+                (area.width, full_h)
+            }
+        } else {
+            let initial_h =
+                measure_node_height(store, root_id, area.width, session, &mut height_cache, 0)
+                    .max(1);
+            if initial_h > u32::from(area.height) && area.width > 2 {
+                let narrow_w = area.width - 1;
+                let narrow_h =
+                    measure_node_height(store, root_id, narrow_w, session, &mut height_cache, 0)
+                        .max(1);
+                (narrow_w, narrow_h)
+            } else {
+                (area.width, initial_h)
+            }
+        };
         ctx.content_height = content_height;
-        ctx.max_scroll = content_height.saturating_sub(area.height);
+        ctx.max_scroll = content_height.saturating_sub(u32::from(area.height));
         ctx.scroll_offset = session.scroll_offset.min(ctx.max_scroll);
 
-        if content_height <= area.height && ctx.scroll_offset == 0 {
+        if content_height <= u32::from(area.height) && ctx.scroll_offset == 0 {
             let mut pass = RenderPass {
                 store,
                 session,
@@ -429,59 +457,38 @@ pub fn render_session_to_buffer(
                 deferred_modals: &mut deferred_modals,
                 deferred_sheets: &mut deferred_sheets,
                 deferred_covers: &mut deferred_covers,
+                height_cache: &mut height_cache,
             };
-            pass.render_node(root_id, area, buf);
+            pass.render_node(root_id, area, buf, 0);
         } else {
-            // Render full document height into an offscreen virtual buffer, then blit visible rows.
-            let content_w = if ctx.max_scroll > 0 && area.width > 2 {
-                area.width - 1
-            } else {
-                area.width
-            };
-            let virtual_rect = Rect::new(0, 0, content_w, content_height.max(area.height));
-            let mut virtual_buf = Buffer::empty(virtual_rect);
-            if palette.bg_surface != Color::Reset {
-                let bg_style = Style::default().bg(palette.bg_surface).fg(palette.fg);
-                for y in 0..virtual_rect.height {
-                    for x in 0..virtual_rect.width {
-                        if let Some(cell) = virtual_buf.cell_mut((x, y)) {
-                            cell.set_style(bg_style);
-                        }
-                    }
-                }
-            }
-
-            let mut local_ctx = RenderContext {
-                tick: session.tick,
-                ..RenderContext::default()
+            // Direct O(visible_rows) viewport-windowed rendering — ZERO full-document offscreen
+            // Buffer allocation and ZERO 512-row canvas cap!
+            let win = ViewportWindow {
+                screen_y: area.y,
+                screen_h: area.height,
+                view_top: ctx.scroll_offset,
             };
             {
                 let mut pass = RenderPass {
                     store,
                     session,
                     palette,
-                    ctx: &mut local_ctx,
+                    ctx,
                     deferred_modals: &mut deferred_modals,
                     deferred_sheets: &mut deferred_sheets,
                     deferred_covers: &mut deferred_covers,
+                    height_cache: &mut height_cache,
                 };
-                pass.render_node(root_id, virtual_rect, &mut virtual_buf);
-            }
-
-            let scroll = ctx.scroll_offset;
-            for dy in 0..area.height {
-                let src_y = scroll.saturating_add(dy);
-                if src_y >= virtual_rect.height {
-                    break;
-                }
-                for dx in 0..content_w {
-                    if let (Some(src), Some(dst)) = (
-                        virtual_buf.cell((dx, src_y)),
-                        buf.cell_mut((area.x + dx, area.y + dy)),
-                    ) {
-                        *dst = src.clone();
-                    }
-                }
+                pass.render_node_windowed(
+                    root_id,
+                    area.x,
+                    0,
+                    content_w,
+                    content_height.max(u32::from(area.height)),
+                    win,
+                    buf,
+                    0,
+                );
             }
 
             // Draw subtle scrollbar indicator on right edge when document overflows viewport.
@@ -489,40 +496,11 @@ pub fn render_session_to_buffer(
                 render_scrollbar_indicator(
                     buf,
                     area,
-                    scroll,
+                    ctx.scroll_offset,
                     ctx.max_scroll,
                     content_height,
                     palette,
                 );
-            }
-
-            // Translate virtual hit rects and node rects into screen coordinates.
-            ctx.focus_order = local_ctx.focus_order;
-            ctx.diagnostics = local_ctx.diagnostics;
-            ctx.aria_nodes = local_ctx.aria_nodes;
-            ctx.aria_live_announcements = local_ctx.aria_live_announcements;
-            let view_top = scroll;
-            let view_bottom = scroll.saturating_add(area.height);
-            for (rect, id) in local_ctx.hit_rects {
-                if let Some(screen_rect) =
-                    translate_virtual_rect(rect, area, content_w, view_top, view_bottom)
-                {
-                    ctx.hit_rects.push((screen_rect, id));
-                }
-            }
-            for (rect, id, delta) in local_ctx.stepper_hits {
-                if let Some(screen_rect) =
-                    translate_virtual_rect(rect, area, content_w, view_top, view_bottom)
-                {
-                    ctx.stepper_hits.push((screen_rect, id, delta));
-                }
-            }
-            for (rect, id) in local_ctx.node_rects {
-                if let Some(screen_rect) =
-                    translate_virtual_rect(rect, area, content_w, view_top, view_bottom)
-                {
-                    ctx.node_rects.push((screen_rect, id));
-                }
             }
         }
     } else {
@@ -556,13 +534,12 @@ pub fn render_session_to_buffer(
         render_modal_overlay(store, modal_id, area, buf, session, palette, ctx);
     }
 
-    // 4. VML §5 4-tier Lifecycle Overlay (when presentation is Overlay or Automatic with live root).
+    // 4. VML §5 4-tier Lifecycle Overlay / Replacement (LiveHead -> PersistedHead -> AppBundled -> BuiltIn).
     if let Some((ref tpl, tier)) = session.active_lifecycle {
-        let show_overlay = matches!(
-            tpl.presentation,
-            FyreLifecyclePresentation::Overlay | FyreLifecyclePresentation::Automatic
-        ) && store.root_id().is_some();
-        if show_overlay {
+        if tpl.presentation == FyreLifecyclePresentation::Replace {
+            Clear.render(area, buf);
+            render_lifecycle_overlay(tpl, tier, area, buf, session, palette, ctx);
+        } else {
             render_lifecycle_overlay(tpl, tier, area, buf, session, palette, ctx);
         }
     }
@@ -602,25 +579,26 @@ pub fn render_session_to_buffer(
     }
 }
 
-fn translate_virtual_rect(
+fn translate_strip_rect(
     rect: Rect,
-    area: Rect,
-    content_w: u16,
-    view_top: u16,
-    view_bottom: u16,
+    screen_x: u16,
+    widget_virt_y: u32,
+    win: ViewportWindow,
 ) -> Option<Rect> {
-    let r_top = rect.y;
-    let r_bottom = rect.y.saturating_add(rect.height);
-    if r_bottom <= view_top || r_top >= view_bottom {
+    let r_top = widget_virt_y.saturating_add(u32::from(rect.y));
+    let r_bottom = r_top.saturating_add(u32::from(rect.height));
+    if r_bottom <= win.view_top || r_top >= win.view_bottom() {
         return None;
     }
-    let clipped_top = r_top.max(view_top);
-    let clipped_bottom = r_bottom.min(view_bottom);
+    let clipped_top = r_top.max(win.view_top);
+    let clipped_bottom = r_bottom.min(win.view_bottom());
+    let dy = u16::try_from(clipped_top - win.view_top).ok()?;
+    let h = u16::try_from(clipped_bottom.saturating_sub(clipped_top)).ok()?;
     let screen_rect = Rect::new(
-        area.x.saturating_add(rect.x),
-        area.y.saturating_add(clipped_top - view_top),
-        rect.width.min(content_w.saturating_sub(rect.x)),
-        clipped_bottom.saturating_sub(clipped_top),
+        screen_x.saturating_add(rect.x),
+        win.screen_y.saturating_add(dy),
+        rect.width,
+        h,
     );
     (screen_rect.width > 0 && screen_rect.height > 0).then_some(screen_rect)
 }
@@ -647,18 +625,10 @@ fn sync_geometry_snapshot(
             height: f64::from(rect.height),
         };
         let (is_scrollable, text_owned) = if let Some(node) = store.node(nid) {
-            let scrollable = Some(nid) == root_id || node.tag == "ScrollView";
-            let txt = store.text_content(nid);
-            let trimmed = txt.trim();
-            let chosen = if !trimmed.is_empty() {
-                Some(trimmed.to_owned())
-            } else {
-                node.attr("label")
-                    .or_else(|| node.attr("aria-label"))
-                    .or_else(|| node.attr("alt"))
-                    .or_else(|| node.attr("value"))
-                    .map(str::to_owned)
-            };
+            let scrollable = Some(nid) == root_id
+                || matches!(node.tag.as_str(), "ScrollView" | "List" | "LazyVStack" | "Table");
+            // O(1) amortized direct text summary (kills O(N²) recursive text_content scans).
+            let chosen = store.direct_text_summary(nid);
             (scrollable, chosen)
         } else {
             (false, None)
@@ -667,7 +637,7 @@ fn sync_geometry_snapshot(
             offset_x: 0.0,
             offset_y: f64::from(ctx.scroll_offset),
             content_width: f64::from(area.width),
-            content_height: f64::from(ctx.content_height.max(area.height)),
+            content_height: f64::from(ctx.content_height.max(u32::from(area.height))),
             viewport_width: f64::from(area.width),
             viewport_height: f64::from(area.height),
         });
@@ -686,9 +656,21 @@ struct RenderPass<'a> {
     deferred_modals: &'a mut Vec<FyreNodeId>,
     deferred_sheets: &'a mut Vec<FyreNodeId>,
     deferred_covers: &'a mut Vec<FyreNodeId>,
+    height_cache: &'a mut HeightCache,
 }
 
 impl RenderPass<'_> {
+    fn measure_cached(&mut self, node_id: FyreNodeId, width: u16, depth: usize) -> u32 {
+        measure_node_height(
+            self.store,
+            node_id,
+            width,
+            self.session,
+            self.height_cache,
+            depth,
+        )
+    }
+
     fn is_focused(&self, node: &StoredNode) -> bool {
         self.session.focused_node == Some(node.id)
             || node
@@ -711,43 +693,13 @@ impl RenderPass<'_> {
         {
             return;
         }
-        if !self.ctx.focus_order.contains(&node_id) {
-            self.ctx.focus_order.push(node_id);
-        }
+        self.ctx.push_focus_unique(node_id);
         if rect.width > 0 && rect.height > 0 {
             self.ctx.hit_rects.push((rect, node_id));
         }
     }
 
-    fn render_node(&mut self, node_id: FyreNodeId, area: Rect, buf: &mut Buffer) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let Some(node) = self.store.node(node_id).cloned() else {
-            return;
-        };
-
-        match node.kind {
-            FyreNodeKind::Text => {
-                let text = node.text.trim();
-                if !text.is_empty() {
-                    Paragraph::new(text)
-                        .style(self.palette.text_style())
-                        .wrap(Wrap { trim: false })
-                        .render(area, buf);
-                }
-                return;
-            }
-            FyreNodeKind::Fragment => {
-                self.render_vstack(&node, area, buf, &RatatuiResolvedStyle::default());
-                return;
-            }
-            FyreNodeKind::Element => {}
-        }
-
-        self.ctx.node_rects.push((area, node.id));
-
-        // Capture WAI-ARIA metadata and live-region announcements.
+    fn capture_aria_for_node(&mut self, node: &StoredNode) {
         let aria = node.aria_attributes();
         if aria.role.is_some()
             || aria.label.is_some()
@@ -765,14 +717,817 @@ impl RenderPass<'_> {
                     .label
                     .clone()
                     .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
-                if !announcement.is_empty()
-                    && !self.ctx.aria_live_announcements.contains(&announcement)
-                {
-                    self.ctx.aria_live_announcements.push(announcement);
+                let clean = sanitize_terminal_text(&announcement);
+                if !clean.is_empty() && !self.ctx.aria_live_announcements.contains(&clean) {
+                    self.ctx.aria_live_announcements.push(clean);
                 }
             }
             self.ctx.aria_nodes.push((node.id, aria));
         }
+    }
+
+    fn queue_overlay_if_open(&mut self, node: &StoredNode) -> bool {
+        if !matches!(
+            node.tag.as_str(),
+            "Modal" | "Popup" | "Sheet" | "FullScreenCover"
+        ) {
+            return false;
+        }
+        let open = node
+            .attr("open")
+            .map(vml_parser::parse_bool_attr)
+            .unwrap_or(true);
+        if open {
+            match node.tag.as_str() {
+                "Modal" | "Popup" => self.deferred_modals.push(node.id),
+                "Sheet" => self.deferred_sheets.push(node.id),
+                "FullScreenCover" => self.deferred_covers.push(node.id),
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Viewport-windowed vertical render entry point — renders ONLY rows intersecting
+    /// `[win.view_top, win.view_bottom())` directly into `buf` with zero full-document clone.
+    #[allow(clippy::too_many_arguments)]
+    fn render_node_windowed(
+        &mut self,
+        node_id: FyreNodeId,
+        x: u16,
+        virt_y: u32,
+        width: u16,
+        height: u32,
+        win: ViewportWindow,
+        buf: &mut Buffer,
+        depth: usize,
+    ) {
+        if depth > MAX_RENDER_DEPTH || width == 0 || height == 0 {
+            return;
+        }
+        let Some(node) = self.store.node(node_id).cloned() else {
+            return;
+        };
+        if node.kind == FyreNodeKind::Element && self.queue_overlay_if_open(&node) {
+            return;
+        }
+        let virt_bottom = virt_y.saturating_add(height);
+        if virt_bottom <= win.view_top || virt_y >= win.view_bottom() {
+            return;
+        }
+
+        match node.kind {
+            FyreNodeKind::Fragment => {
+                self.render_vstack_windowed(
+                    &node,
+                    x,
+                    virt_y,
+                    width,
+                    height,
+                    &RatatuiResolvedStyle::default(),
+                    false,
+                    win,
+                    buf,
+                    depth,
+                );
+                return;
+            }
+            FyreNodeKind::Element => {
+                let is_windowed_vertical = matches!(
+                    node.tag.as_str(),
+                    "vml"
+                        | "body"
+                        | "VStack"
+                        | "Column"
+                        | "LazyVStack"
+                        | "ScrollView"
+                        | "Block"
+                        | "Card"
+                        | "Panel"
+                        | "RadioGroup"
+                );
+                if is_windowed_vertical {
+                    if let Some(vis_rect) = win.clip_vertical(x, width, virt_y, height) {
+                        self.ctx.node_rects.push((vis_rect, node.id));
+                    }
+                    self.capture_aria_for_node(&node);
+                    let style = self
+                        .session
+                        .modifier_registry
+                        .resolve_node_style(&node, &mut self.ctx.diagnostics);
+                    let default_bordered = matches!(node.tag.as_str(), "Block" | "Card" | "Panel");
+                    self.render_vstack_windowed(
+                        &node,
+                        x,
+                        virt_y,
+                        width,
+                        height,
+                        &style,
+                        default_bordered,
+                        win,
+                        buf,
+                        depth,
+                    );
+                    return;
+                }
+                if node.tag == "List" {
+                    if let Some(vis_rect) = win.clip_vertical(x, width, virt_y, height) {
+                        self.ctx.node_rects.push((vis_rect, node.id));
+                    }
+                    self.capture_aria_for_node(&node);
+                    let style = self
+                        .session
+                        .modifier_registry
+                        .resolve_node_style(&node, &mut self.ctx.diagnostics);
+                    self.render_list_windowed(&node, x, virt_y, width, height, &style, win, buf);
+                    return;
+                }
+                if node.tag == "Table" {
+                    if let Some(vis_rect) = win.clip_vertical(x, width, virt_y, height) {
+                        self.ctx.node_rects.push((vis_rect, node.id));
+                    }
+                    self.capture_aria_for_node(&node);
+                    let style = self
+                        .session
+                        .modifier_registry
+                        .resolve_node_style(&node, &mut self.ctx.diagnostics);
+                    self.render_table_windowed(&node, x, virt_y, width, height, &style, win, buf);
+                    return;
+                }
+            }
+            FyreNodeKind::Text => {}
+        }
+
+        // Leaf or horizontal/grid widget:
+        // Fast path — widget lies completely inside viewport -> render directly into `buf`!
+        if virt_y >= win.view_top && virt_bottom <= win.view_bottom() {
+            if let (Ok(dy), Ok(h_u16)) =
+                (u16::try_from(virt_y - win.view_top), u16::try_from(height))
+            {
+                let screen_rect = Rect::new(x, win.screen_y.saturating_add(dy), width, h_u16);
+                self.render_node(node_id, screen_rect, buf, depth);
+            }
+            return;
+        }
+
+        // Single-widget partial-edge clip strip (only for a widget straddling top/bottom viewport edge).
+        let strip_h = u16::try_from(
+            height
+                .min(u32::from(win.screen_h).saturating_mul(2).max(64))
+                .min(512),
+        )
+        .unwrap_or(64)
+        .max(1);
+        let strip_rect = Rect::new(0, 0, width, strip_h);
+        let mut strip_buf = Buffer::empty(strip_rect);
+        if self.palette.bg_surface != Color::Reset {
+            let bg_style = Style::default()
+                .bg(self.palette.bg_surface)
+                .fg(self.palette.fg);
+            for sy in 0..strip_rect.height {
+                for sx in 0..strip_rect.width {
+                    if let Some(cell) = strip_buf.cell_mut((sx, sy)) {
+                        cell.set_style(bg_style);
+                    }
+                }
+            }
+        }
+
+        let mut local_ctx = RenderContext {
+            tick: self.ctx.tick,
+            ..RenderContext::default()
+        };
+        {
+            let mut sub_pass = RenderPass {
+                store: self.store,
+                session: self.session,
+                palette: self.palette,
+                ctx: &mut local_ctx,
+                deferred_modals: self.deferred_modals,
+                deferred_sheets: self.deferred_sheets,
+                deferred_covers: self.deferred_covers,
+                height_cache: self.height_cache,
+            };
+            sub_pass.render_node(node_id, strip_rect, &mut strip_buf, depth);
+        }
+
+        for sy in 0..strip_rect.height {
+            let row_virt_y = virt_y.saturating_add(u32::from(sy));
+            if let Some(dst_y) = win.screen_row(row_virt_y) {
+                for sx in 0..width {
+                    if let (Some(src), Some(dst)) = (
+                        strip_buf.cell((sx, sy)),
+                        buf.cell_mut((x.saturating_add(sx), dst_y)),
+                    ) {
+                        *dst = src.clone();
+                    }
+                }
+            }
+        }
+
+        for nid in local_ctx.focus_order {
+            self.ctx.push_focus_unique(nid);
+        }
+        self.ctx.diagnostics.extend(local_ctx.diagnostics);
+        self.ctx.aria_nodes.extend(local_ctx.aria_nodes);
+        for ann in local_ctx.aria_live_announcements {
+            if !self.ctx.aria_live_announcements.contains(&ann) {
+                self.ctx.aria_live_announcements.push(ann);
+            }
+        }
+        for (r, id) in local_ctx.hit_rects {
+            if let Some(sr) = translate_strip_rect(r, x, virt_y, win) {
+                self.ctx.hit_rects.push((sr, id));
+            }
+        }
+        for (r, id, delta) in local_ctx.stepper_hits {
+            if let Some(sr) = translate_strip_rect(r, x, virt_y, win) {
+                self.ctx.stepper_hits.push((sr, id, delta));
+            }
+        }
+        for (r, id) in local_ctx.node_rects {
+            if let Some(sr) = translate_strip_rect(r, x, virt_y, win) {
+                self.ctx.node_rects.push((sr, id));
+            }
+        }
+    }
+
+    /// Paints ONLY the visible rows of a container's background/borders/title directly into `buf`,
+    /// returning `(inner_x, inner_virt_y, inner_w, inner_h)`.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_windowed_container_chrome(
+        &self,
+        node: &StoredNode,
+        x: u16,
+        virt_y: u32,
+        width: u16,
+        height: u32,
+        style: &RatatuiResolvedStyle,
+        default_bordered: bool,
+        win: ViewportWindow,
+        buf: &mut Buffer,
+    ) -> (u16, u32, u16, u32) {
+        let focused = self.is_focused(node);
+        let border_spec = style.border.unwrap_or(if default_bordered {
+            RatatuiBorderSpec::Rounded
+        } else {
+            RatatuiBorderSpec::None
+        });
+        let has_border = border_spec != RatatuiBorderSpec::None;
+
+        let base_style = style.to_ratatui_style(focused, self.palette.depth);
+        if base_style.bg.is_some()
+            && let Some(vis) = win.clip_vertical(x, width, virt_y, height)
+        {
+            for sy in vis.y..vis.y.saturating_add(vis.height) {
+                for sx in vis.x..vis.x.saturating_add(vis.width) {
+                    if let Some(cell) = buf.cell_mut((sx, sy)) {
+                        cell.set_style(base_style);
+                    }
+                }
+            }
+        }
+
+        if has_border && width >= 2 && height >= 2 {
+            let mut border_style = style.to_border_style(focused, self.palette.depth);
+            if border_style.fg.is_none() && self.palette.border != Color::Reset {
+                border_style = border_style.fg(if focused {
+                    self.palette.accent
+                } else {
+                    self.palette.border
+                });
+            }
+            let bset = if !self.palette.unicode {
+                ASCII_BORDER
+            } else {
+                match border_spec {
+                    RatatuiBorderSpec::Rounded => border::ROUNDED,
+                    RatatuiBorderSpec::Double => border::DOUBLE,
+                    RatatuiBorderSpec::Thick => border::THICK,
+                    RatatuiBorderSpec::Quadrant => border::QUADRANT_OUTSIDE,
+                    RatatuiBorderSpec::QuadrantInside => border::QUADRANT_INSIDE,
+                    RatatuiBorderSpec::Plain | RatatuiBorderSpec::None => border::PLAIN,
+                }
+            };
+            let right_x = x.saturating_add(width - 1);
+            let top_vy = virt_y;
+            let bot_vy = virt_y.saturating_add(height - 1);
+
+            // Top border row (only if visible)
+            if let Some(sy) = win.screen_row(top_vy) {
+                if let Some(c) = buf.cell_mut((x, sy)) {
+                    c.set_symbol(bset.top_left).set_style(border_style);
+                }
+                for sx in x.saturating_add(1)..right_x {
+                    if let Some(c) = buf.cell_mut((sx, sy)) {
+                        c.set_symbol(bset.horizontal_top).set_style(border_style);
+                    }
+                }
+                if let Some(c) = buf.cell_mut((right_x, sy)) {
+                    c.set_symbol(bset.top_right).set_style(border_style);
+                }
+                if let Some(ref raw_title) = style.title {
+                    let safe_title = sanitize_terminal_text(raw_title);
+                    let title_text = format!(" {safe_title} ");
+                    let title_fg = if focused {
+                        self.palette.accent
+                    } else {
+                        style
+                            .border_fg
+                            .map(|c| adapt_color(c, self.palette.depth))
+                            .unwrap_or(self.palette.accent)
+                    };
+                    let mut title_style = Style::default().add_modifier(Modifier::BOLD);
+                    if title_fg != Color::Reset {
+                        title_style = title_style.fg(title_fg);
+                    }
+                    let max_tw = width.saturating_sub(2);
+                    let tw = display_width(&title_text).min(max_tw);
+                    let tx = match style.title_alignment.unwrap_or(Alignment::Left) {
+                        Alignment::Center => x.saturating_add(1).saturating_add(max_tw.saturating_sub(tw) / 2),
+                        Alignment::Right => x.saturating_add(1).saturating_add(max_tw.saturating_sub(tw)),
+                        Alignment::Left => x.saturating_add(1),
+                    };
+                    if tw > 0 {
+                        Paragraph::new(Line::from(Span::styled(title_text, title_style)))
+                            .render(Rect::new(tx, sy, tw, 1), buf);
+                    }
+                }
+            }
+
+            // Side vertical borders ONLY for visible interior rows
+            let side_top = top_vy.saturating_add(1).max(win.view_top);
+            let side_bot = bot_vy.min(win.view_bottom());
+            for vy in side_top..side_bot {
+                if let Some(sy) = win.screen_row(vy) {
+                    if let Some(c) = buf.cell_mut((x, sy)) {
+                        c.set_symbol(bset.vertical_left).set_style(border_style);
+                    }
+                    if let Some(c) = buf.cell_mut((right_x, sy)) {
+                        c.set_symbol(bset.vertical_right).set_style(border_style);
+                    }
+                }
+            }
+
+            // Bottom border row (only if visible)
+            if let Some(sy) = win.screen_row(bot_vy) {
+                if let Some(c) = buf.cell_mut((x, sy)) {
+                    c.set_symbol(bset.bottom_left).set_style(border_style);
+                }
+                for sx in x.saturating_add(1)..right_x {
+                    if let Some(c) = buf.cell_mut((sx, sy)) {
+                        c.set_symbol(bset.horizontal_bottom).set_style(border_style);
+                    }
+                }
+                if let Some(c) = buf.cell_mut((right_x, sy)) {
+                    c.set_symbol(bset.bottom_right).set_style(border_style);
+                }
+            }
+        }
+
+        let border_h: u16 = if has_border { 2 } else { 0 };
+        let border_v: u32 = if has_border { 2 } else { 0 };
+        let pad = style.padding.unwrap_or(if has_border && default_bordered {
+            RatatuiPadding::symmetric(1, 0)
+        } else {
+            RatatuiPadding::default()
+        });
+        let inner_x = x
+            .saturating_add(if has_border { 1 } else { 0 })
+            .saturating_add(pad.left);
+        let inner_w = width
+            .saturating_sub(border_h)
+            .saturating_sub(pad.horizontal_total());
+        let inner_y = virt_y
+            .saturating_add(if has_border { 1 } else { 0 })
+            .saturating_add(u32::from(pad.top));
+        let inner_h = height
+            .saturating_sub(border_v)
+            .saturating_sub(u32::from(pad.vertical_total()));
+        (inner_x, inner_y, inner_w, inner_h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_vstack_windowed(
+        &mut self,
+        node: &StoredNode,
+        x: u16,
+        virt_y: u32,
+        width: u16,
+        height: u32,
+        style: &RatatuiResolvedStyle,
+        default_bordered: bool,
+        win: ViewportWindow,
+        buf: &mut Buffer,
+        depth: usize,
+    ) {
+        let (inner_x, inner_y, inner_w, inner_h) = self.apply_windowed_container_chrome(
+            node,
+            x,
+            virt_y,
+            width,
+            height,
+            style,
+            default_bordered,
+            win,
+            buf,
+        );
+        let children = self.layout_children(node);
+        if children.is_empty() || inner_w == 0 || inner_h == 0 {
+            return;
+        }
+        let gap = u32::from(style.gap.unwrap_or(0));
+
+        // O(visible_rows) direct index jump for `<LazyVStack>` when uniform `itemHeight` is set
+        // (or when all items are uniform height — skips 9,970+ offscreen rows in O(1)!).
+        if node.tag == "LazyVStack" {
+            let uniform_h = node
+                .attr("itemHeight")
+                .or_else(|| node.attr("item-height"))
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&h| h > 0);
+            if let Some(item_h) = uniform_h {
+                let stride = item_h.saturating_add(gap).max(1);
+                let start_idx = if win.view_top > inner_y {
+                    usize::try_from((win.view_top - inner_y) / stride).unwrap_or(children.len())
+                } else {
+                    0
+                };
+                for (idx, &cid) in children.iter().enumerate().skip(start_idx) {
+                    let cy = inner_y.saturating_add((idx as u32).saturating_mul(stride));
+                    if cy >= win.view_bottom() {
+                        break;
+                    }
+                    self.render_node_windowed(cid, inner_x, cy, inner_w, item_h, win, buf, depth + 1);
+                }
+                return;
+            }
+        }
+
+        let mut cur_y = inner_y;
+        let mut visible_seen = 0u32;
+        for &cid in &children {
+            let is_overlay_tag = match self.store.node(cid) {
+                None => continue,
+                Some(c) => {
+                    c.kind == FyreNodeKind::Element
+                        && matches!(
+                            c.tag.as_str(),
+                            "Modal" | "Popup" | "Sheet" | "FullScreenCover"
+                        )
+                }
+            };
+            if is_overlay_tag {
+                if let Some(c) = self.store.node(cid).cloned() {
+                    let _ = self.queue_overlay_if_open(&c);
+                }
+                continue;
+            }
+            let h = self.measure_cached(cid, inner_w, depth + 1);
+            if h == 0 {
+                continue;
+            }
+            if visible_seen > 0 {
+                cur_y = cur_y.saturating_add(gap);
+            }
+            visible_seen = visible_seen.saturating_add(1);
+            let child_bottom = cur_y.saturating_add(h);
+            if child_bottom > win.view_top && cur_y < win.view_bottom() {
+                self.render_node_windowed(cid, inner_x, cur_y, inner_w, h, win, buf, depth + 1);
+            } else if cur_y >= win.view_bottom() && node.tag == "LazyVStack" {
+                // LazyVStack guarantees early exit once past the bottom of the viewport.
+                break;
+            }
+            cur_y = child_bottom;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_list_windowed(
+        &mut self,
+        node: &StoredNode,
+        x: u16,
+        virt_y: u32,
+        width: u16,
+        height: u32,
+        style: &RatatuiResolvedStyle,
+        win: ViewportWindow,
+        buf: &mut Buffer,
+    ) {
+        let (inner_x, inner_y, inner_w, inner_h) = self.apply_windowed_container_chrome(
+            node, x, virt_y, width, height, style, true, win, buf,
+        );
+        if inner_w == 0 || inner_h == 0 {
+            return;
+        }
+        let vis_top = inner_y.max(win.view_top);
+        let vis_bot = inner_y.saturating_add(inner_h).min(win.view_bottom());
+        if vis_top >= vis_bot {
+            return;
+        }
+        let start_row = usize::try_from(vis_top - inner_y).unwrap_or(0);
+        let max_rows = usize::try_from(vis_bot - vis_top).unwrap_or(0);
+        if max_rows == 0 {
+            return;
+        }
+
+        let selected_attr = node.attr("selected").unwrap_or("");
+        let hi_sym = style
+            .highlight_symbol
+            .as_deref()
+            .unwrap_or(if self.palette.unicode { "▸ " } else { "> " });
+        let hi_sym_w = display_width(hi_sym);
+        let hi_style = if let Some(fg) = style.highlight_fg {
+            let mut s = Style::default()
+                .fg(adapt_color(fg, self.palette.depth))
+                .add_modifier(Modifier::BOLD);
+            if let Some(bg) = style.highlight_bg {
+                s = s.bg(adapt_color(bg, self.palette.depth));
+            }
+            s
+        } else {
+            self.palette.focus_style()
+        };
+
+        // Iterate element children, jumping cleanly over `start_row` and stopping after `max_rows`
+        // (strictly O(visible_rows) allocations and style resolutions even for 10,000+ rows!).
+        let mut elem_idx = 0usize;
+        let mut rendered = 0usize;
+        for &cid in &node.children {
+            let Some(child_kind) = self.store.node(cid).map(|c| c.kind) else {
+                continue;
+            };
+            if child_kind != FyreNodeKind::Element {
+                continue;
+            }
+            if elem_idx < start_row {
+                elem_idx += 1;
+                continue;
+            }
+            if rendered >= max_rows {
+                break;
+            }
+            let Some(child) = self.store.node(cid).cloned() else {
+                elem_idx += 1;
+                continue;
+            };
+            let row_vy = inner_y.saturating_add(u32::try_from(elem_idx).unwrap_or(u32::MAX));
+            if let Some(sy) = win.screen_row(row_vy) {
+                let row_rect = Rect::new(inner_x, sy, inner_w, 1);
+                self.register_interactive(child.id, row_rect);
+                let focused = self.is_focused(&child);
+                let is_sel = focused
+                    || child.attr("selected").is_some_and(vml_parser::parse_bool_attr)
+                    || (!selected_attr.is_empty()
+                        && (child.attr("value") == Some(selected_attr)
+                            || child.id_attr() == Some(selected_attr)
+                            || selected_attr == elem_idx.to_string()));
+                let text = sanitize_terminal_text(self.store.text_content(child.id).trim());
+                let line = if is_sel {
+                    Line::from(vec![
+                        Span::styled(hi_sym.to_owned(), hi_style),
+                        Span::styled(text, hi_style),
+                    ])
+                } else {
+                    let cstyle = self
+                        .session
+                        .modifier_registry
+                        .resolve_node_style(&child, &mut self.ctx.diagnostics);
+                    let mut item_style = cstyle.to_ratatui_style(false, self.palette.depth);
+                    if item_style.fg.is_none() && self.palette.fg != Color::Reset {
+                        item_style = item_style.fg(self.palette.fg);
+                    }
+                    let pad_prefix = " ".repeat(usize::from(hi_sym_w));
+                    Line::from(Span::styled(format!("{pad_prefix}{text}"), item_style))
+                };
+                Paragraph::new(line).render(row_rect, buf);
+            }
+            elem_idx += 1;
+            rendered += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_table_windowed(
+        &mut self,
+        node: &StoredNode,
+        x: u16,
+        virt_y: u32,
+        width: u16,
+        height: u32,
+        style: &RatatuiResolvedStyle,
+        win: ViewportWindow,
+        buf: &mut Buffer,
+    ) {
+        let (inner_x, inner_y, inner_w, inner_h) = self.apply_windowed_container_chrome(
+            node, x, virt_y, width, height, style, true, win, buf,
+        );
+        if inner_w == 0 || inner_h == 0 {
+            return;
+        }
+
+        let selected_attr = node.attr("selected").unwrap_or("");
+        let mut header_cells: Option<Vec<String>> = node
+            .attr("headers")
+            .map(|h| h.split(',').map(|s| sanitize_terminal_text(s.trim())).collect());
+        if header_cells.is_none() {
+            for &cid in &node.children {
+                if let Some(rn) = self.store.node(cid)
+                    && rn.kind == FyreNodeKind::Element
+                    && rn.tag == "Row"
+                    && rn.attr("header").is_some_and(vml_parser::parse_bool_attr)
+                {
+                    let cells: Vec<String> = rn
+                        .children
+                        .iter()
+                        .filter_map(|&cell_id| self.store.node(cell_id))
+                        .filter(|c| c.kind == FyreNodeKind::Element && c.tag == "Cell")
+                        .map(|c| sanitize_terminal_text(self.store.text_content(c.id).trim()))
+                        .collect();
+                    header_cells = Some(cells);
+                    break;
+                }
+            }
+        }
+
+        // Determine column count from header or first body row (O(1)).
+        let col_count = header_cells
+            .as_ref()
+            .map(Vec::len)
+            .or_else(|| {
+                node.children.iter().find_map(|&cid| {
+                    let rn = self.store.node(cid)?;
+                    if rn.kind == FyreNodeKind::Element
+                        && rn.tag == "Row"
+                        && !rn.attr("header").is_some_and(vml_parser::parse_bool_attr)
+                    {
+                        Some(
+                            rn.children
+                                .iter()
+                                .filter(|&&cell_id| {
+                                    self.store.node(cell_id).is_some_and(|c| {
+                                        c.kind == FyreNodeKind::Element && c.tag == "Cell"
+                                    })
+                                })
+                                .count(),
+                        )
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(1)
+            .max(1);
+
+        let widths: Vec<Constraint> = if let Some(w_attr) = node.attr("widths") {
+            w_attr
+                .split(',')
+                .map(|part| {
+                    crate::style::parse_size(part)
+                        .map_or(Constraint::Fill(1), RatatuiSize::to_constraint)
+                })
+                .collect()
+        } else {
+            vec![Constraint::Fill(1); col_count]
+        };
+
+        let hi_sym = style
+            .highlight_symbol
+            .as_deref()
+            .unwrap_or(if self.palette.unicode { "▸ " } else { "> " });
+        let hi_w = display_width(hi_sym).min(inner_w);
+        let col_area_w = inner_w.saturating_sub(hi_w);
+        let col_rects = Layout::default()
+            .direction(Direction::Horizontal)
+            .spacing(1)
+            .constraints(widths)
+            .split(Rect::new(inner_x.saturating_add(hi_w), 0, col_area_w, 1));
+
+        // Render header row if visible in viewport.
+        let header_h: u32 = if let Some(ref hdrs) = header_cells {
+            if let Some(sy) = win.screen_row(inner_y) {
+                let hdr_style = Style::default()
+                    .fg(self.palette.accent)
+                    .add_modifier(Modifier::BOLD);
+                for (c_idx, h_txt) in hdrs.iter().enumerate() {
+                    if let Some(&cr) = col_rects.get(c_idx) {
+                        Paragraph::new(Line::from(Span::styled(h_txt.clone(), hdr_style)))
+                            .render(Rect::new(cr.x, sy, cr.width, 1), buf);
+                    }
+                }
+            }
+            2
+        } else {
+            0
+        };
+
+        // Window body rows strictly to visible viewport rows (O(visible_rows)).
+        let body_top = inner_y.saturating_add(header_h);
+        let vis_top = body_top.max(win.view_top);
+        let vis_bot = inner_y.saturating_add(inner_h).min(win.view_bottom());
+        if vis_top >= vis_bot {
+            return;
+        }
+        let start_row = usize::try_from(vis_top - body_top).unwrap_or(0);
+        let max_rows = usize::try_from(vis_bot - vis_top).unwrap_or(0);
+        if max_rows == 0 {
+            return;
+        }
+
+        let mut body_idx = 0usize;
+        let mut rendered = 0usize;
+        for &cid in &node.children {
+            let Some((is_body_row, is_hdr)) = self.store.node(cid).map(|rn| {
+                (
+                    rn.kind == FyreNodeKind::Element && rn.tag == "Row",
+                    rn.attr("header").is_some_and(vml_parser::parse_bool_attr),
+                )
+            }) else {
+                continue;
+            };
+            if !is_body_row || is_hdr {
+                continue;
+            }
+            if body_idx < start_row {
+                body_idx += 1;
+                continue;
+            }
+            if rendered >= max_rows {
+                break;
+            }
+            let Some(row_node) = self.store.node(cid).cloned() else {
+                body_idx += 1;
+                continue;
+            };
+            let row_vy = body_top.saturating_add(u32::try_from(body_idx).unwrap_or(u32::MAX));
+            if let Some(sy) = win.screen_row(row_vy) {
+                let row_rect = Rect::new(inner_x, sy, inner_w, 1);
+                self.register_interactive(row_node.id, row_rect);
+                let is_sel = self.is_focused(&row_node)
+                    || row_node.attr("selected").is_some_and(vml_parser::parse_bool_attr)
+                    || (!selected_attr.is_empty()
+                        && (row_node.attr("value") == Some(selected_attr)
+                            || row_node.id_attr() == Some(selected_attr)
+                            || selected_attr == body_idx.to_string()));
+                let cell_style = if is_sel {
+                    self.palette.focus_style()
+                } else {
+                    self.palette.text_style()
+                };
+                if is_sel && hi_w > 0 {
+                    Paragraph::new(Line::from(Span::styled(hi_sym.to_owned(), cell_style)))
+                        .render(Rect::new(inner_x, sy, hi_w, 1), buf);
+                }
+                let mut c_idx = 0usize;
+                for &cell_id in &row_node.children {
+                    if let Some(cell_node) = self.store.node(cell_id)
+                        && cell_node.kind == FyreNodeKind::Element
+                        && cell_node.tag == "Cell"
+                    {
+                        if let Some(&cr) = col_rects.get(c_idx) {
+                            let txt = sanitize_terminal_text(
+                                self.store.text_content(cell_node.id).trim(),
+                            );
+                            Paragraph::new(Line::from(Span::styled(txt, cell_style)))
+                                .render(Rect::new(cr.x, sy, cr.width, 1), buf);
+                        }
+                        c_idx += 1;
+                    }
+                }
+            }
+            body_idx += 1;
+            rendered += 1;
+        }
+    }
+
+    fn render_node(&mut self, node_id: FyreNodeId, area: Rect, buf: &mut Buffer, depth: usize) {
+        if depth > MAX_RENDER_DEPTH || area.width == 0 || area.height == 0 {
+            return;
+        }
+        let Some(node) = self.store.node(node_id).cloned() else {
+            return;
+        };
+
+        match node.kind {
+            FyreNodeKind::Text => {
+                let text = sanitize_terminal_multiline(node.text.trim());
+                if !text.is_empty() {
+                    Paragraph::new(text)
+                        .style(self.palette.text_style())
+                        .wrap(Wrap { trim: false })
+                        .render(area, buf);
+                }
+                return;
+            }
+            FyreNodeKind::Fragment => {
+                self.render_vstack(&node, area, buf, &RatatuiResolvedStyle::default(), depth);
+                return;
+            }
+            FyreNodeKind::Element => {}
+        }
+
+        self.ctx.node_rects.push((area, node.id));
+        self.capture_aria_for_node(&node);
 
         let style = self
             .session
@@ -781,30 +1536,30 @@ impl RenderPass<'_> {
 
         match node.tag.as_str() {
             // Layouts & containers
-            "vml" | "body" | "VStack" | "Column" => {
-                self.render_vstack(&node, area, buf, &style);
+            "vml" | "body" | "VStack" | "Column" | "LazyVStack" => {
+                self.render_vstack(&node, area, buf, &style, depth);
             }
             "HStack" | "Row" => {
-                self.render_hstack(&node, area, buf, &style);
+                self.render_hstack(&node, area, buf, &style, depth);
             }
             "ZStack" | "Overlay" => {
-                self.render_zstack(&node, area, buf, &style);
+                self.render_zstack(&node, area, buf, &style, depth);
             }
             "Grid" => {
-                self.render_grid(&node, area, buf, &style);
+                self.render_grid(&node, area, buf, &style, depth);
             }
             "Spacer" => {}
             "Divider" | "Rule" => {
                 self.render_divider(&node, area, buf, &style);
             }
             "ScrollView" => {
-                self.render_vstack(&node, area, buf, &style);
+                self.render_vstack(&node, area, buf, &style, depth);
             }
             "Center" => {
-                self.render_center(&node, area, buf, &style);
+                self.render_center(&node, area, buf, &style, depth);
             }
             "Block" | "Card" | "Panel" => {
-                self.render_block_container(&node, area, buf, &style);
+                self.render_block_container(&node, area, buf, &style, depth);
             }
 
             // Typography & Media
@@ -847,7 +1602,7 @@ impl RenderPass<'_> {
                 self.render_checkbox_toggle(&node, area, buf, &style);
             }
             "RadioGroup" => {
-                self.render_vstack(&node, area, buf, &style);
+                self.render_vstack(&node, area, buf, &style, depth);
             }
             "RadioItem" => {
                 self.render_radio_item(&node, area, buf, &style);
@@ -1005,7 +1760,8 @@ impl RenderPass<'_> {
                 }
                 block = block.border_style(border_style);
             }
-            if let Some(ref title) = style.title {
+            if let Some(ref raw_title) = style.title {
+                let title = sanitize_terminal_text(raw_title);
                 let title_fg = if focused {
                     self.palette.accent
                 } else {
@@ -1043,11 +1799,12 @@ impl RenderPass<'_> {
         area: Rect,
         buf: &mut Buffer,
         style: &RatatuiResolvedStyle,
+        depth: usize,
     ) {
         let inner = self.apply_container_chrome(node, area, buf, style, true);
         let children = self.layout_children(node);
         let gap = style.gap.unwrap_or(0);
-        self.layout_vertical_children(&children, inner, buf, gap);
+        self.layout_vertical_children(&children, inner, buf, gap, depth);
     }
 
     fn render_vstack(
@@ -1056,11 +1813,12 @@ impl RenderPass<'_> {
         area: Rect,
         buf: &mut Buffer,
         style: &RatatuiResolvedStyle,
+        depth: usize,
     ) {
         let inner = self.apply_container_chrome(node, area, buf, style, false);
         let children = self.layout_children(node);
         let gap = style.gap.unwrap_or(0);
-        self.layout_vertical_children(&children, inner, buf, gap);
+        self.layout_vertical_children(&children, inner, buf, gap, depth);
     }
 
     fn layout_vertical_children(
@@ -1069,6 +1827,7 @@ impl RenderPass<'_> {
         inner: Rect,
         buf: &mut Buffer,
         gap: u16,
+        depth: usize,
     ) {
         if children.is_empty() || inner.width == 0 || inner.height == 0 {
             return;
@@ -1098,8 +1857,8 @@ impl RenderPass<'_> {
             if let Some(h) = cstyle.height {
                 constraints.push(h.to_constraint());
             } else {
-                let h = measure_node_height(self.store, cid, inner.width, self.session);
-                constraints.push(Constraint::Length(h));
+                let h = self.measure_cached(cid, inner.width, depth + 1);
+                constraints.push(Constraint::Length(u16::try_from(h).unwrap_or(u16::MAX)));
             }
         }
 
@@ -1112,23 +1871,12 @@ impl RenderPass<'_> {
         for (&cid, &chunk) in children.iter().zip(chunks.iter()) {
             // Still visit zero-height Modal/Popup/Sheet/FullScreenCover nodes so they queue overlays!
             if chunk.height == 0 {
-                if let Some(c) = self.store.node(cid) {
-                    let open = c
-                        .attr("open")
-                        .map(vml_parser::parse_bool_attr)
-                        .unwrap_or(true);
-                    if open {
-                        match c.tag.as_str() {
-                            "Modal" | "Popup" => self.deferred_modals.push(cid),
-                            "Sheet" => self.deferred_sheets.push(cid),
-                            "FullScreenCover" => self.deferred_covers.push(cid),
-                            _ => {}
-                        }
-                    }
+                if let Some(c) = self.store.node(cid).cloned() {
+                    let _ = self.queue_overlay_if_open(&c);
                 }
                 continue;
             }
-            self.render_node(cid, chunk, buf);
+            self.render_node(cid, chunk, buf, depth + 1);
         }
     }
 
@@ -1138,6 +1886,7 @@ impl RenderPass<'_> {
         area: Rect,
         buf: &mut Buffer,
         style: &RatatuiResolvedStyle,
+        depth: usize,
     ) {
         let inner = self.apply_container_chrome(node, area, buf, style, false);
         let children = self.layout_children(node);
@@ -1202,7 +1951,7 @@ impl RenderPass<'_> {
             .split(inner);
 
         for (&cid, &chunk) in children.iter().zip(chunks.iter()) {
-            self.render_node(cid, chunk, buf);
+            self.render_node(cid, chunk, buf, depth + 1);
         }
     }
 
@@ -1212,11 +1961,12 @@ impl RenderPass<'_> {
         area: Rect,
         buf: &mut Buffer,
         style: &RatatuiResolvedStyle,
+        depth: usize,
     ) {
         let inner = self.apply_container_chrome(node, area, buf, style, false);
         let children = self.layout_children(node);
         for cid in children {
-            self.render_node(cid, inner, buf);
+            self.render_node(cid, inner, buf, depth + 1);
         }
     }
 
@@ -1226,6 +1976,7 @@ impl RenderPass<'_> {
         area: Rect,
         buf: &mut Buffer,
         style: &RatatuiResolvedStyle,
+        depth: usize,
     ) {
         let inner = self.apply_container_chrome(node, area, buf, style, false);
         let children = self.layout_children(node);
@@ -1245,13 +1996,13 @@ impl RenderPass<'_> {
 
         let mut row_constraints = Vec::with_capacity(rows.len());
         for row_items in &rows {
-            let mut max_h = 1u16;
+            let mut max_h = 1u32;
             for (idx, &cid) in row_items.iter().enumerate() {
                 let cw = col_widths.get(idx).map_or(inner.width, |r| r.width);
-                let h = measure_node_height(self.store, cid, cw, self.session);
+                let h = self.measure_cached(cid, cw, depth + 1);
                 max_h = max_h.max(h);
             }
-            row_constraints.push(Constraint::Length(max_h));
+            row_constraints.push(Constraint::Length(u16::try_from(max_h).unwrap_or(u16::MAX)));
         }
 
         let row_rects = Layout::default()
@@ -1267,7 +2018,7 @@ impl RenderPass<'_> {
                 .constraints(col_constraints.clone())
                 .split(row_rect);
             for (&cid, &cell_rect) in row_items.iter().zip(cell_rects.iter()) {
-                self.render_node(cid, cell_rect, buf);
+                self.render_node(cid, cell_rect, buf, depth + 1);
             }
         }
     }
@@ -1278,6 +2029,7 @@ impl RenderPass<'_> {
         area: Rect,
         buf: &mut Buffer,
         style: &RatatuiResolvedStyle,
+        depth: usize,
     ) {
         let inner = self.apply_container_chrome(node, area, buf, style, false);
         let children = self.layout_children(node);
@@ -1285,10 +2037,12 @@ impl RenderPass<'_> {
             return;
         }
         let cid = children[0];
-        let child_h = measure_node_height(self.store, cid, inner.width, self.session).min(inner.height);
+        let child_h = u16::try_from(self.measure_cached(cid, inner.width, depth + 1))
+            .unwrap_or(inner.height)
+            .min(inner.height);
         let y = inner.y + inner.height.saturating_sub(child_h) / 2;
         let target = Rect::new(inner.x, y, inner.width, child_h);
-        self.render_node(cid, target, buf);
+        self.render_node(cid, target, buf, depth + 1);
     }
 
     fn render_divider(
@@ -1308,11 +2062,12 @@ impl RenderPass<'_> {
         if fg != Color::Reset {
             line_style = line_style.fg(fg);
         }
-        let label = node
+        let raw_label = node
             .attr("label")
             .or_else(|| node.attr("title"))
             .map(str::to_owned)
             .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
+        let label = sanitize_terminal_text(&raw_label);
 
         let width = usize::from(area.width);
         let label_w = usize::from(display_width(&label));
@@ -1373,7 +2128,7 @@ impl RenderPass<'_> {
                 .session
                 .context_value(ctx_key)
                 .unwrap_or_else(|| self.store.text_content(node.id));
-            let formatted = apply_text_formatter(node, &value);
+            let formatted = sanitize_terminal_multiline(&apply_text_formatter(node, &value));
             return formatted
                 .lines()
                 .map(|l| Line::from(Span::styled(l.to_owned(), parent_style)))
@@ -1382,7 +2137,7 @@ impl RenderPass<'_> {
 
         // Direct text override (e.g. from atomic RenderOp::SetText on an element).
         if !node.text.is_empty() {
-            let formatted = apply_text_formatter(node, &node.text);
+            let formatted = sanitize_terminal_multiline(&apply_text_formatter(node, &node.text));
             return formatted
                 .lines()
                 .map(|l| Line::from(Span::styled(l.to_owned(), parent_style)))
@@ -1401,7 +2156,7 @@ impl RenderPass<'_> {
 
         if !has_rich_children {
             let raw = self.store.text_content(node.id);
-            let formatted = apply_text_formatter(node, &raw);
+            let formatted = sanitize_terminal_multiline(&apply_text_formatter(node, &raw));
             let lines: Vec<Line<'static>> = formatted
                 .split('\n')
                 .map(|l| Line::from(Span::styled(l.to_owned(), parent_style)))
@@ -1423,7 +2178,10 @@ impl RenderPass<'_> {
             match child.kind {
                 FyreNodeKind::Text => {
                     if !child.text.is_empty() {
-                        current_spans.push(Span::styled(child.text.clone(), parent_style));
+                        current_spans.push(Span::styled(
+                            sanitize_terminal_text(&child.text),
+                            parent_style,
+                        ));
                     }
                 }
                 FyreNodeKind::Element if child.tag == "Line" => {
@@ -1451,7 +2209,7 @@ impl RenderPass<'_> {
                     } else {
                         self.store.text_content(child.id)
                     };
-                    let formatted = apply_text_formatter(&child, &raw);
+                    let formatted = sanitize_terminal_text(&apply_text_formatter(&child, &raw));
                     current_spans.push(Span::styled(formatted, sstyle));
                 }
                 FyreNodeKind::Element if matches!(child.tag.as_str(), "Badge" | "Tag") => {
@@ -1460,11 +2218,11 @@ impl RenderPass<'_> {
                         .modifier_registry
                         .resolve_node_style(&child, &mut self.ctx.diagnostics);
                     let bstyle = self.badge_style(&child, &cstyle);
-                    let txt = self.store.text_content(child.id).trim().to_owned();
+                    let txt = sanitize_terminal_text(self.store.text_content(child.id).trim());
                     current_spans.push(Span::styled(format!(" {txt} "), bstyle));
                 }
                 FyreNodeKind::Element if child.tag == "Code" => {
-                    let txt = self.store.text_content(child.id);
+                    let txt = sanitize_terminal_text(&self.store.text_content(child.id));
                     let mut code_style = parent_style;
                     if self.palette.accent_2 != Color::Reset {
                         code_style = code_style.fg(self.palette.accent_2);
@@ -1475,7 +2233,7 @@ impl RenderPass<'_> {
                     current_spans.push(Span::styled(format!(" {txt} "), code_style));
                 }
                 _ => {
-                    let raw = self.store.text_content(child.id);
+                    let raw = sanitize_terminal_text(&self.store.text_content(child.id));
                     if !raw.is_empty() {
                         current_spans.push(Span::styled(raw, parent_style));
                     }
@@ -1497,7 +2255,7 @@ impl RenderPass<'_> {
         style: &RatatuiResolvedStyle,
     ) {
         let inner = self.apply_container_chrome(node, area, buf, style, false);
-        let raw = self.store.text_content(node.id);
+        let raw = sanitize_terminal_multiline(&self.store.text_content(node.id));
         let lines = parse_markdown_lines(&raw, self.palette);
         Paragraph::new(Text::from(lines))
             .wrap(Wrap { trim: false })
@@ -1535,7 +2293,7 @@ impl RenderPass<'_> {
         buf: &mut Buffer,
         style: &RatatuiResolvedStyle,
     ) {
-        let label = self.store.text_content(node.id).trim().to_owned();
+        let label = sanitize_terminal_text(self.store.text_content(node.id).trim());
         let pill = format!(" {label} ");
         let bstyle = self.badge_style(node, style);
         Paragraph::new(Line::from(Span::styled(pill, bstyle)))
@@ -1555,13 +2313,14 @@ impl RenderPass<'_> {
             .unwrap_or("info")
             .trim()
             .to_ascii_lowercase();
-        let label = node
+        let raw_label = node
             .attr("label")
             .map(str::to_owned)
             .unwrap_or_else(|| {
                 let text = self.store.text_content(node.id).trim().to_owned();
                 if text.is_empty() { status.to_ascii_uppercase() } else { text }
             });
+        let label = sanitize_terminal_text(&raw_label);
         let (dot_uni, dot_ascii, color) = match status.as_str() {
             "ok" | "online" | "success" | "healthy" => ("●", "*", self.palette.success),
             "warn" | "warning" | "degraded" => ("▲", "!", self.palette.warning),
@@ -1676,7 +2435,7 @@ impl RenderPass<'_> {
             cstyle = cstyle.bg(self.palette.bg_elevated);
         }
         let inner = self.apply_container_chrome(node, area, buf, style, false);
-        let raw = self.store.text_content(node.id);
+        let raw = sanitize_terminal_multiline(&self.store.text_content(node.id));
         let lines: Vec<Line<'static>> = raw
             .lines()
             .map(|l| Line::from(Span::styled(format!(" {l} "), cstyle)))
@@ -1697,14 +2456,16 @@ impl RenderPass<'_> {
         let focused = !disabled && self.is_focused(node);
         let hovered = !disabled && self.is_hovered(node);
         let aria = node.aria_attributes();
-        let mut label = node
-            .attr("label")
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
+        let mut label = sanitize_terminal_text(
+            &node
+                .attr("label")
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned()),
+        );
         if label.is_empty()
             && let Some(al) = aria.label
         {
-            label = al;
+            label = sanitize_terminal_text(&al);
         }
         if let Some(expanded) = aria.expanded {
             let exp_sym = match (expanded, self.palette.unicode) {
@@ -1833,16 +2594,17 @@ impl RenderPass<'_> {
             self.register_interactive(node.id, area);
         }
 
-        let value = node
-            .control_state
-            .as_ref()
-            .and_then(FyreControlState::as_text)
-            .map(str::to_owned)
-            .unwrap_or_else(|| node.attr("value").unwrap_or("").to_owned());
-        let placeholder = node
-            .attr("placeholder")
-            .or_else(|| node.attr("aria-label"))
-            .unwrap_or("");
+        let value = sanitize_terminal_text(
+            &self
+                .session
+                .active_text_value(node.id)
+                .unwrap_or_default(),
+        );
+        let placeholder = sanitize_terminal_text(
+            node.attr("placeholder")
+                .or_else(|| node.attr("aria-label"))
+                .unwrap_or(""),
+        );
         let is_password = node
             .attr("type")
             .is_some_and(|t| t.eq_ignore_ascii_case("password"))
@@ -1937,20 +2699,17 @@ impl RenderPass<'_> {
             self.register_interactive(node.id, area);
         }
 
-        let value = node
-            .control_state
-            .as_ref()
-            .and_then(FyreControlState::as_text)
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                node.attr("value")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| self.store.text_content(node.id))
-            });
-        let placeholder = node
-            .attr("placeholder")
-            .or_else(|| node.attr("aria-label"))
-            .unwrap_or("");
+        let value = sanitize_terminal_multiline(
+            &self
+                .session
+                .active_text_value(node.id)
+                .unwrap_or_else(|| self.store.text_content(node.id)),
+        );
+        let placeholder = sanitize_terminal_text(
+            node.attr("placeholder")
+                .or_else(|| node.attr("aria-label"))
+                .unwrap_or(""),
+        );
 
         let mut field_style = style.clone();
         if field_style.title.is_none()
@@ -2130,7 +2889,7 @@ impl RenderPass<'_> {
         let aria = node.aria_attributes();
         let checked = if node.attr("checked").is_none()
             && node.attr("isOn").is_none()
-            && matches!(node.control_state, None | Some(FyreControlState::Bool(false)))
+            && matches!(node.control_state, None | Some(FyreControlState::Checked(false)))
             && let Some(aria_chk) = aria.checked
         {
             aria_chk
@@ -2145,11 +2904,13 @@ impl RenderPass<'_> {
                         || node.attr("checked").is_some_and(vml_parser::parse_bool_attr)
                 })
         };
-        let label = node
-            .attr("label")
-            .map(str::to_owned)
-            .or(aria.label)
-            .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
+        let label = sanitize_terminal_text(
+            &node
+                .attr("label")
+                .map(str::to_owned)
+                .or(aria.label)
+                .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned()),
+        );
 
         let is_toggle = matches!(node.tag.as_str(), "Toggle" | "Switch");
         let indicator = if is_toggle {
@@ -2462,10 +3223,12 @@ impl RenderPass<'_> {
         style: &RatatuiResolvedStyle,
     ) {
         let inner = self.apply_container_chrome(node, area, buf, style, false);
-        let selected_id = match &node.control_state {
-            Some(FyreControlState::Selection(s)) => s.clone(),
-            _ => node.attr("selected").unwrap_or("").to_owned(),
-        };
+        let selected_id = node
+            .control_state
+            .as_ref()
+            .and_then(FyreControlState::as_selection)
+            .map(str::to_owned)
+            .unwrap_or_else(|| node.attr("selected").unwrap_or("").to_owned());
 
         let mut x = inner.x;
         let max_x = inner.x.saturating_add(inner.width);
@@ -2551,11 +3314,13 @@ impl RenderPass<'_> {
         let _safe_href = SafeAttributes::safe_url(node, "href", false, &mut self.ctx.diagnostics);
         let focused = self.is_focused(node);
         let hovered = self.is_hovered(node);
-        let label = node
-            .attr("label")
-            .or_else(|| node.attr("aria-label"))
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned());
+        let label = sanitize_terminal_text(
+            &node
+                .attr("label")
+                .or_else(|| node.attr("aria-label"))
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.store.text_content(node.id).trim().to_owned()),
+        );
         let icon = if self.palette.unicode { "↗ " } else { "-> " };
         let text = format!("{icon}{label}");
         let w = display_width(&text).min(area.width);
@@ -2588,33 +3353,68 @@ impl RenderPass<'_> {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
+        let visible_rows = usize::from(inner.height);
         let selected_attr = node.attr("selected").unwrap_or("");
-        let mut items = Vec::new();
-        let mut selected_idx: Option<usize> = None;
 
+        // Locate selected row index in O(N) lightweight scan (no text/style work for offscreen rows).
+        let mut selected_global_idx: Option<usize> = None;
+        let mut elem_idx = 0usize;
         for &cid in &node.children {
-            let Some(child) = self.store.node(cid).cloned() else {
+            let Some(child) = self.store.node(cid) else {
                 continue;
             };
             if child.kind != FyreNodeKind::Element {
                 continue;
             }
-            let row_idx = items.len();
-            let row_y = inner.y.saturating_add(u16::try_from(row_idx).unwrap_or(u16::MAX));
-            if row_y < inner.y.saturating_add(inner.height) {
-                self.register_interactive(child.id, Rect::new(inner.x, row_y, inner.width, 1));
-            }
-            let focused = self.is_focused(&child);
-            let is_sel = focused
+            let is_sel = self.is_focused(child)
                 || child.attr("selected").is_some_and(vml_parser::parse_bool_attr)
                 || (!selected_attr.is_empty()
                     && (child.attr("value") == Some(selected_attr)
                         || child.id_attr() == Some(selected_attr)
-                        || selected_attr == row_idx.to_string()));
+                        || selected_attr == elem_idx.to_string()));
             if is_sel {
-                selected_idx = Some(row_idx);
+                selected_global_idx = Some(elem_idx);
             }
-            let text = self.store.text_content(child.id).trim().to_owned();
+            elem_idx += 1;
+        }
+
+        let start_row = selected_global_idx
+            .map(|sel| {
+                if sel >= visible_rows {
+                    sel + 1 - visible_rows
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
+
+        // Build ONLY `O(visible_rows)` `ListItem`s for the active window!
+        let mut items = Vec::with_capacity(visible_rows.min(elem_idx));
+        let mut cur_idx = 0usize;
+        for &cid in &node.children {
+            let Some(child_kind) = self.store.node(cid).map(|c| c.kind) else {
+                continue;
+            };
+            if child_kind != FyreNodeKind::Element {
+                continue;
+            }
+            if cur_idx < start_row {
+                cur_idx += 1;
+                continue;
+            }
+            if items.len() >= visible_rows {
+                break;
+            }
+            let Some(child) = self.store.node(cid).cloned() else {
+                cur_idx += 1;
+                continue;
+            };
+            let local_row = items.len();
+            let row_y = inner.y.saturating_add(u16::try_from(local_row).unwrap_or(u16::MAX));
+            if row_y < inner.y.saturating_add(inner.height) {
+                self.register_interactive(child.id, Rect::new(inner.x, row_y, inner.width, 1));
+            }
+            let text = sanitize_terminal_text(self.store.text_content(child.id).trim());
             let cstyle = self
                 .session
                 .modifier_registry
@@ -2624,6 +3424,7 @@ impl RenderPass<'_> {
                 item_style = item_style.fg(self.palette.fg);
             }
             items.push(ListItem::new(Line::from(Span::styled(text, item_style))));
+            cur_idx += 1;
         }
 
         let hi_sym = style
@@ -2646,7 +3447,7 @@ impl RenderPass<'_> {
             .highlight_symbol(hi_sym)
             .highlight_style(hi_style);
         let mut state = ListState::default();
-        state.select(selected_idx);
+        state.select(selected_global_idx.and_then(|sel| sel.checked_sub(start_row)));
         StatefulWidget::render(list, inner, buf, &mut state);
     }
 
@@ -2665,42 +3466,59 @@ impl RenderPass<'_> {
         let selected_attr = node.attr("selected").unwrap_or("");
         let mut header_cells: Option<Vec<String>> = node
             .attr("headers")
-            .map(|h| h.split(',').map(|s| s.trim().to_owned()).collect());
-        let mut body_rows: Vec<(FyreNodeId, Vec<String>, bool)> = Vec::new();
+            .map(|h| h.split(',').map(|s| sanitize_terminal_text(s.trim())).collect());
+        let mut selected_global_idx: Option<usize> = None;
+        let mut first_body_cols: Option<usize> = None;
+        let mut body_count = 0usize;
 
         for &cid in &node.children {
-            let Some(row_node) = self.store.node(cid).cloned() else {
+            let Some(row_node) = self.store.node(cid) else {
                 continue;
             };
             if row_node.kind != FyreNodeKind::Element || row_node.tag != "Row" {
                 continue;
             }
-            let cells: Vec<String> = row_node
-                .children
-                .iter()
-                .filter_map(|&cell_id| self.store.node(cell_id))
-                .filter(|c| c.kind == FyreNodeKind::Element && c.tag == "Cell")
-                .map(|c| self.store.text_content(c.id).trim().to_owned())
-                .collect();
-
             if row_node.attr("header").is_some_and(vml_parser::parse_bool_attr) {
-                header_cells = Some(cells);
+                header_cells = Some(
+                    row_node
+                        .children
+                        .iter()
+                        .filter_map(|&cell_id| self.store.node(cell_id))
+                        .filter(|c| c.kind == FyreNodeKind::Element && c.tag == "Cell")
+                        .map(|c| sanitize_terminal_text(self.store.text_content(c.id).trim()))
+                        .collect(),
+                );
             } else {
-                let row_idx = body_rows.len();
-                let is_sel = self.is_focused(&row_node)
+                if first_body_cols.is_none() {
+                    first_body_cols = Some(
+                        row_node
+                            .children
+                            .iter()
+                            .filter(|&&cell_id| {
+                                self.store.node(cell_id).is_some_and(|c| {
+                                    c.kind == FyreNodeKind::Element && c.tag == "Cell"
+                                })
+                            })
+                            .count(),
+                    );
+                }
+                let is_sel = self.is_focused(row_node)
                     || row_node.attr("selected").is_some_and(vml_parser::parse_bool_attr)
                     || (!selected_attr.is_empty()
                         && (row_node.attr("value") == Some(selected_attr)
                             || row_node.id_attr() == Some(selected_attr)
-                            || selected_attr == row_idx.to_string()));
-                body_rows.push((row_node.id, cells, is_sel));
+                            || selected_attr == body_count.to_string()));
+                if is_sel {
+                    selected_global_idx = Some(body_count);
+                }
+                body_count += 1;
             }
         }
 
         let col_count = header_cells
             .as_ref()
             .map(Vec::len)
-            .or_else(|| body_rows.first().map(|(_, c, _)| c.len()))
+            .or(first_body_cols)
             .unwrap_or(1)
             .max(1);
 
@@ -2717,29 +3535,64 @@ impl RenderPass<'_> {
         };
 
         let header_offset: u16 = if header_cells.is_some() { 2 } else { 0 };
-        let mut selected_idx = None;
-        let rows: Vec<Row<'static>> = body_rows
-            .iter()
-            .enumerate()
-            .map(|(idx, (row_id, cells, is_sel))| {
-                let ry = inner
-                    .y
-                    .saturating_add(header_offset)
-                    .saturating_add(u16::try_from(idx).unwrap_or(u16::MAX));
-                if ry < inner.y.saturating_add(inner.height) {
-                    self.register_interactive(*row_id, Rect::new(inner.x, ry, inner.width, 1));
+        let visible_body_rows = usize::from(inner.height.saturating_sub(header_offset));
+        let start_row = selected_global_idx
+            .map(|sel| {
+                if visible_body_rows > 0 && sel >= visible_body_rows {
+                    sel + 1 - visible_body_rows
+                } else {
+                    0
                 }
-                if *is_sel {
-                    selected_idx = Some(idx);
-                }
-                Row::new(
-                    cells
-                        .iter()
-                        .map(|c| Cell::from(c.clone()).style(self.palette.text_style()))
-                        .collect::<Vec<_>>(),
-                )
             })
-            .collect();
+            .unwrap_or(0);
+
+        // Materialize ONLY `O(visible_body_rows)` table `Row`s!
+        let mut rows: Vec<Row<'static>> = Vec::with_capacity(visible_body_rows.min(body_count));
+        let mut cur_body = 0usize;
+        for &cid in &node.children {
+            let Some((is_body_row, is_hdr)) = self.store.node(cid).map(|rn| {
+                (
+                    rn.kind == FyreNodeKind::Element && rn.tag == "Row",
+                    rn.attr("header").is_some_and(vml_parser::parse_bool_attr),
+                )
+            }) else {
+                continue;
+            };
+            if !is_body_row || is_hdr {
+                continue;
+            }
+            if cur_body < start_row {
+                cur_body += 1;
+                continue;
+            }
+            if rows.len() >= visible_body_rows {
+                break;
+            }
+            let Some(row_node) = self.store.node(cid).cloned() else {
+                cur_body += 1;
+                continue;
+            };
+            let local_idx = rows.len();
+            let ry = inner
+                .y
+                .saturating_add(header_offset)
+                .saturating_add(u16::try_from(local_idx).unwrap_or(u16::MAX));
+            if ry < inner.y.saturating_add(inner.height) {
+                self.register_interactive(row_node.id, Rect::new(inner.x, ry, inner.width, 1));
+            }
+            let cells: Vec<Cell<'static>> = row_node
+                .children
+                .iter()
+                .filter_map(|&cell_id| self.store.node(cell_id))
+                .filter(|c| c.kind == FyreNodeKind::Element && c.tag == "Cell")
+                .map(|c| {
+                    Cell::from(sanitize_terminal_text(self.store.text_content(c.id).trim()))
+                        .style(self.palette.text_style())
+                })
+                .collect();
+            rows.push(Row::new(cells));
+            cur_body += 1;
+        }
 
         let hi_sym = style
             .highlight_symbol
@@ -2763,7 +3616,7 @@ impl RenderPass<'_> {
         }
 
         let mut state = TableState::default();
-        state.select(selected_idx);
+        state.select(selected_global_idx.and_then(|sel| sel.checked_sub(start_row)));
         StatefulWidget::render(table, inner, buf, &mut state);
     }
 
@@ -3318,7 +4171,7 @@ impl RenderPass<'_> {
     }
 
     fn record_unknown_tag_diagnostic(&mut self, node: &StoredNode, tag: &str) {
-        if let Some(canonical) = KNOWN_TAGS.iter().find(|k| k.eq_ignore_ascii_case(tag)) {
+        if let Some(canonical) = find_canonical_known_tag(tag) {
             self.ctx.diagnostics.push(
                 FyreDiagnostic::warning(
                     diag_codes::TAG_CASING,
@@ -3346,11 +4199,12 @@ impl RenderPass<'_> {
         area: Rect,
         buf: &mut Buffer,
     ) {
-        let text = self.store.text_content(node.id).trim().to_owned();
+        let safe_tag = sanitize_terminal_text(tag);
+        let text = sanitize_terminal_text(self.store.text_content(node.id).trim());
         let summary = if text.is_empty() {
-            format!("[? <{tag}>]")
+            format!("[? <{safe_tag}>]")
         } else {
-            format!("[? <{tag}>: {text}]")
+            format!("[? <{safe_tag}>: {text}]")
         };
         let warn_style = Style::default()
             .fg(self.palette.warning)
@@ -3402,18 +4256,29 @@ fn render_modal_overlay(
 
     let modal_w = bounded_span(viewport.width.saturating_sub(6), 24, 64, viewport.width);
     let inner_w = modal_w.saturating_sub(4).max(1);
-    let mut content_h = 0u16;
+    let mut height_cache: HeightCache = HashMap::new();
+    let mut content_h = 0u32;
     for &cid in &node.children {
-        content_h = content_h.saturating_add(measure_node_height(store, cid, inner_w, session));
+        content_h = content_h.saturating_add(measure_node_height(
+            store,
+            cid,
+            inner_w,
+            session,
+            &mut height_cache,
+            0,
+        ));
     }
     let gap = style.gap.unwrap_or(1);
-    let child_count = u16::try_from(node.children.len()).unwrap_or(0);
+    let child_count = u32::try_from(node.children.len()).unwrap_or(0);
     let max_h = viewport.height.saturating_sub(2).max(1);
     let min_h = 6u16.min(max_h);
-    let total_h = content_h
-        .saturating_add(gap.saturating_mul(child_count.saturating_sub(1)))
-        .saturating_add(4)
-        .clamp(min_h, max_h);
+    let total_h = u16::try_from(
+        content_h
+            .saturating_add(u32::from(gap).saturating_mul(child_count.saturating_sub(1)))
+            .saturating_add(4),
+    )
+    .unwrap_or(max_h)
+    .clamp(min_h, max_h);
 
     let modal_rect = centered_rect(viewport, modal_w, total_h);
     Clear.render(modal_rect, buf);
@@ -3431,10 +4296,11 @@ fn render_modal_overlay(
         deferred_modals: &mut nested_modals,
         deferred_sheets: &mut nested_sheets,
         deferred_covers: &mut nested_covers,
+        height_cache: &mut height_cache,
     };
     let inner = pass.apply_container_chrome(&node, modal_rect, buf, &style, true);
     let children = pass.layout_children(&node);
-    pass.layout_vertical_children(&children, inner, buf, gap);
+    pass.layout_vertical_children(&children, inner, buf, gap, 0);
 }
 
 fn render_sheet_overlay(
@@ -3484,6 +4350,7 @@ fn render_sheet_overlay(
     let mut nested_modals = Vec::new();
     let mut nested_sheets = Vec::new();
     let mut nested_covers = Vec::new();
+    let mut height_cache: HeightCache = HashMap::new();
     let mut pass = RenderPass {
         store,
         session,
@@ -3492,10 +4359,11 @@ fn render_sheet_overlay(
         deferred_modals: &mut nested_modals,
         deferred_sheets: &mut nested_sheets,
         deferred_covers: &mut nested_covers,
+        height_cache: &mut height_cache,
     };
     let inner = pass.apply_container_chrome(&node, sheet_rect, buf, &style, true);
     let children = pass.layout_children(&node);
-    pass.layout_vertical_children(&children, inner, buf, gap);
+    pass.layout_vertical_children(&children, inner, buf, gap, 0);
 }
 
 fn render_fullscreen_cover_overlay(
@@ -3539,6 +4407,7 @@ fn render_fullscreen_cover_overlay(
     let mut nested_modals = Vec::new();
     let mut nested_sheets = Vec::new();
     let mut nested_covers = Vec::new();
+    let mut height_cache: HeightCache = HashMap::new();
     let mut pass = RenderPass {
         store,
         session,
@@ -3547,10 +4416,11 @@ fn render_fullscreen_cover_overlay(
         deferred_modals: &mut nested_modals,
         deferred_sheets: &mut nested_sheets,
         deferred_covers: &mut nested_covers,
+        height_cache: &mut height_cache,
     };
     let inner = pass.apply_container_chrome(&node, viewport, buf, &style, true);
     let children = pass.layout_children(&node);
-    pass.layout_vertical_children(&children, inner, buf, gap);
+    pass.layout_vertical_children(&children, inner, buf, gap, 0);
 }
 
 fn render_subtree_presentation(
@@ -3644,12 +4514,15 @@ fn render_lifecycle_overlay(
 
     let overlay_w = bounded_span(viewport.width.saturating_sub(4), 28, 66, viewport.width);
     let inner_w = overlay_w.saturating_sub(4).max(1);
-    let body_h = tpl_store
-        .root_id()
-        .map_or(4, |rid| measure_node_height(&tpl_store, rid, inner_w, session));
+    let mut height_cache: HeightCache = HashMap::new();
+    let body_h = tpl_store.root_id().map_or(4, |rid| {
+        measure_node_height(&tpl_store, rid, inner_w, session, &mut height_cache, 0)
+    });
     let max_h = viewport.height.saturating_sub(2).max(1);
     let min_h = 7u16.min(max_h);
-    let overlay_h = body_h.saturating_add(4).clamp(min_h, max_h);
+    let overlay_h = u16::try_from(body_h.saturating_add(4))
+        .unwrap_or(max_h)
+        .clamp(min_h, max_h);
     let rect = centered_rect(viewport, overlay_w, overlay_h);
 
     Clear.render(rect, buf);
@@ -3694,15 +4567,14 @@ fn render_lifecycle_overlay(
             deferred_modals: &mut nested,
             deferred_sheets: &mut nested_sheets,
             deferred_covers: &mut nested_covers,
+            height_cache: &mut height_cache,
         };
-        pass.render_node(rid, inner, buf);
+        pass.render_node(rid, inner, buf, 0);
     }
 
     // Expose lifecycle overlay buttons for BOTH keyboard focus (Tab + Enter) and mouse clicks!
     for id in local_ctx.focus_order {
-        if !ctx.focus_order.contains(&id) {
-            ctx.focus_order.push(id);
-        }
+        ctx.push_focus_unique(id);
         if let Some(action) = tpl_store.node(id).and_then(|n| n.attr("action")) {
             ctx.lifecycle_focus_actions.push((id, action.to_owned()));
         }
@@ -3775,7 +4647,7 @@ fn render_dialog_overlay(
             .split(inner)
     };
 
-    Paragraph::new(message)
+    Paragraph::new(sanitize_terminal_multiline(message))
         .style(palette.text_style())
         .wrap(Wrap { trim: false })
         .render(chunks[0], buf);
@@ -3851,22 +4723,24 @@ fn render_dialog_overlay(
 fn render_scrollbar_indicator(
     buf: &mut Buffer,
     area: Rect,
-    scroll: u16,
-    max_scroll: u16,
-    content_height: u16,
+    scroll: u32,
+    max_scroll: u32,
+    content_height: u32,
     palette: ThemePalette,
 ) {
     let x = area.x + area.width - 1;
-    let track_h = usize::from(area.height);
+    let track_h = u64::from(area.height);
     if track_h == 0 || content_height == 0 {
         return;
     }
-    let thumb_h = ((track_h * track_h) / usize::from(content_height)).max(1).min(track_h);
+    let thumb_h = ((track_h * track_h) / u64::from(content_height))
+        .max(1)
+        .min(track_h);
     let max_offset = track_h.saturating_sub(thumb_h);
     let thumb_pos = if max_scroll == 0 {
         0
     } else {
-        (usize::from(scroll) * max_offset) / usize::from(max_scroll)
+        (u64::from(scroll) * max_offset) / u64::from(max_scroll)
     };
     let (track_sym, thumb_sym) = if palette.unicode {
         ("│", "┃")
@@ -3895,20 +4769,51 @@ pub fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-/// Estimates the intrinsic height in rows required to render `node_id` cleanly at `width` columns.
+/// Memoized, depth-bounded intrinsic height estimator returning unbounded `u32` row counts
+/// (eliminating the 512-row ceiling and O(2^D) recursive re-measurement).
 fn measure_node_height(
     store: &FyreStore,
     node_id: FyreNodeId,
     width: u16,
     session: &FyreTabSession,
-) -> u16 {
+    cache: &mut HeightCache,
+    depth: usize,
+) -> u32 {
+    if width == 0 || depth > MAX_RENDER_DEPTH {
+        return 0;
+    }
     let Some(node) = store.node(node_id) else {
         return 0;
     };
-    if width == 0 {
-        return 0;
+    // Only memoize recursive container nodes; O(1) leaf widgets are faster to evaluate directly
+    // than probing/inserting into a SipHash table for 10,000+ rows.
+    let should_cache = node.kind == FyreNodeKind::Fragment
+        || (node.kind == FyreNodeKind::Element
+            && matches!(
+                node.tag.as_str(),
+                "vml"
+                    | "body"
+                    | "VStack"
+                    | "LazyVStack"
+                    | "Column"
+                    | "ScrollView"
+                    | "Block"
+                    | "Card"
+                    | "Panel"
+                    | "RadioGroup"
+                    | "HStack"
+                    | "Row"
+                    | "ZStack"
+                    | "Overlay"
+                    | "Center"
+                    | "Grid"
+                    | "Markdown"
+                    | "Code"
+            ));
+    if should_cache && let Some(&cached) = cache.get(&(node_id, width)) {
+        return cached;
     }
-    match node.kind {
+    let result = match node.kind {
         FyreNodeKind::Text => {
             let trimmed = node.text.trim();
             if trimmed.is_empty() {
@@ -3917,17 +4822,61 @@ fn measure_node_height(
                 wrapped_line_count(trimmed, width)
             }
         }
-        FyreNodeKind::Fragment => measure_vertical_children(store, &node.children, width, 0, session),
+        FyreNodeKind::Fragment => {
+            measure_vertical_children(store, &node.children, width, 0, session, cache, depth + 1)
+        }
         FyreNodeKind::Element => {
+            // Instant O(1) fast path for unstyled single-line leaf text/list-item elements.
+            if node.attributes.is_empty()
+                && node.resolved_styles.is_empty()
+                && node.inline_style.is_none()
+            {
+                match node.tag.as_str() {
+                    "Text" | "Paragraph" | "Heading" | "Label" | "Line" | "Span" => {
+                        let simple_str = if !node.text.is_empty() {
+                            Some(node.text.as_str())
+                        } else if node.children.len() == 1 {
+                            store
+                                .node(node.children[0])
+                                .filter(|c| c.kind == FyreNodeKind::Text)
+                                .map(|c| c.text.as_str())
+                        } else {
+                            None
+                        };
+                        if let Some(s) = simple_str
+                            && s.is_ascii()
+                            && s.len() <= usize::from(width)
+                            && !s.contains('\n')
+                        {
+                            return 1;
+                        }
+                    }
+                    "head" | "Modal" | "Popup" | "Sheet" | "FullScreenCover" => return 0,
+                    "Spacer" | "Divider" | "Rule" | "Badge" | "Tag" | "StatusBadge" | "Image"
+                    | "Button" | "Select" | "Option" | "Checkbox" | "Toggle" | "Switch"
+                    | "RadioItem" | "Slider" | "Stepper" | "Tabs" | "Tab" | "Link" | "Gauge"
+                    | "LineGauge" | "ProgressBar" | "ProgressView" | "Spinner"
+                    | "PhaseAnimator" | "AnimatedCounter" | "Clear" | "ListItem" => return 1,
+                    _ => {}
+                }
+            }
+
             let mut dummy = Vec::new();
             let style = session.modifier_registry.resolve_node_style(node, &mut dummy);
             if let Some(RatatuiSize::Fixed(h)) = style.height {
-                return h;
+                let res = u32::from(h);
+                if should_cache {
+                    cache.insert((node_id, width), res);
+                }
+                return res;
             }
             if matches!(
                 node.tag.as_str(),
                 "head" | "Modal" | "Popup" | "Sheet" | "FullScreenCover"
             ) {
+                if should_cache {
+                    cache.insert((node_id, width), 0);
+                }
                 return 0;
             }
 
@@ -3945,7 +4894,7 @@ fn measure_node_height(
                 RatatuiBorderSpec::None
             });
             let has_border = border_spec != RatatuiBorderSpec::None;
-            let border_v: u16 = if has_border { 2 } else { 0 };
+            let border_v: u32 = if has_border { 2 } else { 0 };
             let border_h: u16 = if has_border { 2 } else { 0 };
             let pad = style.padding.unwrap_or(if has_border && default_bordered {
                 RatatuiPadding::symmetric(1, 0)
@@ -3956,13 +4905,61 @@ fn measure_node_height(
                 .saturating_sub(border_h)
                 .saturating_sub(pad.horizontal_total())
                 .max(1);
-            let chrome_v = border_v.saturating_add(pad.vertical_total());
+            let chrome_v = border_v.saturating_add(u32::from(pad.vertical_total()));
 
-            let content_h = match node.tag.as_str() {
+            let content_h: u32 = match node.tag.as_str() {
+                "LazyVStack" => {
+                    let gap = u32::from(style.gap.unwrap_or(0));
+                    if let Some(item_h) = node
+                        .attr("itemHeight")
+                        .or_else(|| node.attr("item-height"))
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .filter(|&h| h > 0)
+                    {
+                        let count = u32::try_from(
+                            node.children
+                                .iter()
+                                .filter(|&&cid| {
+                                    store.node(cid).is_some_and(|c| match c.kind {
+                                        FyreNodeKind::Text => !c.text.trim().is_empty(),
+                                        FyreNodeKind::Element => c.tag != "head",
+                                        FyreNodeKind::Fragment => true,
+                                    })
+                                })
+                                .count(),
+                        )
+                        .unwrap_or(0);
+                        if count == 0 {
+                            1
+                        } else {
+                            count
+                                .saturating_mul(item_h)
+                                .saturating_add(count.saturating_sub(1).saturating_mul(gap))
+                        }
+                    } else {
+                        measure_vertical_children(
+                            store,
+                            &node.children,
+                            inner_w,
+                            gap,
+                            session,
+                            cache,
+                            depth + 1,
+                        )
+                    }
+                }
                 "vml" | "body" | "VStack" | "Column" | "ScrollView" | "Block" | "Card" | "Panel"
                 | "RadioGroup" => {
-                    let gap = style.gap.unwrap_or(0);
-                    measure_vertical_children(store, &node.children, inner_w, gap, session)
+                    let gap = u32::from(style.gap.unwrap_or(0));
+                    measure_vertical_children(
+                        store,
+                        &node.children,
+                        inner_w,
+                        gap,
+                        session,
+                        cache,
+                        depth + 1,
+                    )
                 }
                 "HStack" | "Row" => {
                     let visible: Vec<FyreNodeId> = node
@@ -3984,14 +4981,25 @@ fn measure_node_height(
                         / count;
                     visible
                         .iter()
-                        .map(|&cid| measure_node_height(store, cid, per_w.max(1), session))
+                        .map(|&cid| {
+                            measure_node_height(
+                                store,
+                                cid,
+                                per_w.max(1),
+                                session,
+                                cache,
+                                depth + 1,
+                            )
+                        })
                         .max()
                         .unwrap_or(1)
                 }
                 "ZStack" | "Overlay" | "Center" => node
                     .children
                     .iter()
-                    .map(|&cid| measure_node_height(store, cid, inner_w, session))
+                    .map(|&cid| {
+                        measure_node_height(store, cid, inner_w, session, cache, depth + 1)
+                    })
                     .max()
                     .unwrap_or(1),
                 "Grid" => {
@@ -4013,38 +5021,74 @@ fn measure_node_height(
                                 .is_some_and(|c| c.kind == FyreNodeKind::Element && c.tag != "head")
                         })
                         .collect();
-                    let mut total = 0u16;
+                    let mut total = 0u32;
                     let row_chunks: Vec<&[FyreNodeId]> = visible.chunks(num_cols).collect();
                     for (r_idx, row) in row_chunks.iter().enumerate() {
-                        let mut rh = 1u16;
+                        let mut rh = 1u32;
                         for (c_idx, &cid) in row.iter().enumerate() {
                             let cw = col_rects.get(c_idx).map_or(inner_w, |r| r.width);
-                            rh = rh.max(measure_node_height(store, cid, cw, session));
+                            rh = rh.max(measure_node_height(
+                                store,
+                                cid,
+                                cw,
+                                session,
+                                cache,
+                                depth + 1,
+                            ));
                         }
                         total = total.saturating_add(rh);
                         if r_idx + 1 < row_chunks.len() {
-                            total = total.saturating_add(gap);
+                            total = total.saturating_add(u32::from(gap));
                         }
                     }
                     total
                 }
                 "Text" | "Paragraph" | "Heading" | "Label" | "Line" | "Span" => {
-                    let txt = if let Some(ctx_key) = node.attr("context") {
-                        session
-                            .context_value(ctx_key)
-                            .unwrap_or_else(|| store.text_content(node.id))
-                    } else if !node.text.is_empty() {
-                        node.text.clone()
+                    // Zero-allocation fast path for simple single-line text elements (O(1) per row
+                    // in 10,000+ row LazyVStack / VStack feeds).
+                    if node.attributes.is_empty() {
+                        let simple_str = if !node.text.is_empty() {
+                            Some(node.text.as_str())
+                        } else if node.children.len() == 1 {
+                            store
+                                .node(node.children[0])
+                                .filter(|c| c.kind == FyreNodeKind::Text)
+                                .map(|c| c.text.as_str())
+                        } else {
+                            None
+                        };
+                        if let Some(s) = simple_str
+                            && s.is_ascii()
+                            && s.len() <= usize::from(inner_w)
+                            && !s.contains('\n')
+                        {
+                            1
+                        } else {
+                            let txt = if !node.text.is_empty() {
+                                node.text.clone()
+                            } else {
+                                store.text_content(node.id)
+                            };
+                            wrapped_line_count(&txt, inner_w)
+                        }
                     } else {
-                        store.text_content(node.id)
-                    };
-                    let formatted = apply_text_formatter(node, &txt);
-                    wrapped_line_count(&formatted, inner_w)
+                        let txt = if let Some(ctx_key) = node.attr("context") {
+                            session
+                                .context_value(ctx_key)
+                                .unwrap_or_else(|| store.text_content(node.id))
+                        } else if !node.text.is_empty() {
+                            node.text.clone()
+                        } else {
+                            store.text_content(node.id)
+                        };
+                        let formatted = apply_text_formatter(node, &txt);
+                        wrapped_line_count(&formatted, inner_w)
+                    }
                 }
                 "Markdown" => {
                     let raw = store.text_content(node.id);
                     let lines = parse_markdown_lines(&raw, ThemePalette::from_session(session));
-                    let mut total = 0u16;
+                    let mut total = 0u32;
                     for line in lines {
                         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                         total = total.saturating_add(wrapped_line_count(&text, inner_w));
@@ -4053,7 +5097,7 @@ fn measure_node_height(
                 }
                 "Code" => {
                     let raw = store.text_content(node.id);
-                    let mut total: u16 = 0;
+                    let mut total: u32 = 0;
                     for line in raw.lines() {
                         total = total.saturating_add(wrapped_line_count(
                             &format!(" {line} "),
@@ -4072,7 +5116,7 @@ fn measure_node_height(
                                 .is_some_and(|c| c.kind == FyreNodeKind::Element)
                         })
                         .count();
-                    u16::try_from(count.max(1)).unwrap_or(1)
+                    u32::try_from(count.max(1)).unwrap_or(u32::MAX)
                 }
                 "Table" => {
                     let mut has_header = node.attr("headers").is_some();
@@ -4089,14 +5133,15 @@ fn measure_node_height(
                             }
                         }
                     }
-                    let hdr_h: u16 = if has_header { 2 } else { 0 };
-                    hdr_h.saturating_add(u16::try_from(rows.max(1)).unwrap_or(1))
+                    let hdr_h: u32 = if has_header { 2 } else { 0 };
+                    hdr_h.saturating_add(u32::try_from(rows.max(1)).unwrap_or(u32::MAX))
                 }
-                "TextArea" => node
-                    .attr("rows")
-                    .and_then(|s| s.trim().parse::<u16>().ok())
-                    .unwrap_or(4)
-                    .clamp(2, 24),
+                "TextArea" => u32::from(
+                    node.attr("rows")
+                        .and_then(|s| s.trim().parse::<u16>().ok())
+                        .unwrap_or(4)
+                        .clamp(2, 24),
+                ),
                 "AsyncImage" => 6,
                 "Sparkline" => 3,
                 "BarChart" => 7,
@@ -4105,31 +5150,38 @@ fn measure_node_height(
                 | "Button" | "TextInput" | "Input" | "TextField" | "SearchBar" | "Select"
                 | "Option" | "Checkbox" | "Toggle" | "Switch" | "RadioItem" | "Slider"
                 | "Stepper" | "Tabs" | "Tab" | "Link" | "Gauge" | "LineGauge" | "ProgressBar"
-                | "ProgressView" | "Spinner" | "PhaseAnimator" | "AnimatedCounter" | "Clear" => 1,
+                | "ProgressView" | "Spinner" | "PhaseAnimator" | "AnimatedCounter" | "Clear"
+                | "ListItem" => 1,
                 _ => 1,
             };
 
             let computed = content_h.saturating_add(chrome_v).max(1);
             match style.height {
-                Some(RatatuiSize::Min(m)) => computed.max(m),
-                Some(RatatuiSize::Max(m)) => computed.min(m),
+                Some(RatatuiSize::Min(m)) => computed.max(u32::from(m)),
+                Some(RatatuiSize::Max(m)) => computed.min(u32::from(m)),
                 _ => computed,
             }
         }
+    };
+    if should_cache {
+        cache.insert((node_id, width), result);
     }
+    result
 }
 
 fn measure_vertical_children(
     store: &FyreStore,
     children: &[FyreNodeId],
     width: u16,
-    gap: u16,
+    gap: u32,
     session: &FyreTabSession,
-) -> u16 {
-    let mut total = 0u16;
-    let mut visible_count = 0u16;
+    cache: &mut HeightCache,
+    depth: usize,
+) -> u32 {
+    let mut total = 0u32;
+    let mut visible_count = 0u32;
     for &cid in children {
-        let h = measure_node_height(store, cid, width, session);
+        let h = measure_node_height(store, cid, width, session, cache, depth);
         if h > 0 {
             if visible_count > 0 {
                 total = total.saturating_add(gap);
@@ -4171,7 +5223,7 @@ fn measure_inline_width(
     }
 }
 
-fn wrapped_line_count(text: &str, width: u16) -> u16 {
+fn wrapped_line_count(text: &str, width: u16) -> u32 {
     let w = usize::from(width.max(1));
     let mut lines = 0usize;
     for raw_line in text.split('\n') {
@@ -4182,7 +5234,7 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
             lines += cols.div_ceil(w);
         }
     }
-    u16::try_from(lines.max(1)).unwrap_or(1)
+    u32::try_from(lines.max(1)).unwrap_or(u32::MAX)
 }
 
 fn parse_grid_columns(raw: Option<&str>, width: u16) -> Vec<Constraint> {

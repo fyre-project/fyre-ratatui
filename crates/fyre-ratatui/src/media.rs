@@ -4,20 +4,22 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use fyre_bridge::FyreColorDepth;
+use fyre_bridge::{FyreColorDepth, UrlContext, sanitize_url};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
+use crate::capabilities::sanitize_terminal_text;
+use crate::registry::is_allowed_internal_image_uri;
 use crate::style::adapt_color;
 
 /// Maximum cached decoded images in [`FyreImageCache`].
@@ -309,14 +311,35 @@ impl FyreImageCache {
             return hit;
         }
 
-        // Fast synchronous local sources (`fyre://sample/*` and `data:*`).
+        // Reject raw control/C1 bytes or whitespace inside URLs before any local or network handling.
+        if trimmed.chars().any(|c| {
+            let cp = c as u32;
+            cp < 0x20 || cp == 0x7F || (0x80..=0x9F).contains(&cp)
+        }) {
+            return self.cache_failed(trimmed, "rejected image URL containing control characters".to_owned());
+        }
+
+        // Fast synchronous local sources (`fyre://sample/<alnum>` and validated `data:` URIs).
         if let Some(rest) = trimmed.strip_prefix("fyre://sample/") {
+            if !is_allowed_internal_image_uri(trimmed) {
+                return self.cache_failed(trimmed, "invalid procedural fyre://sample/ identifier".to_owned());
+            }
             let entry = CachedImageEntry::Ready(generate_sample_bitmap(rest));
             if let Ok(mut guard) = self.inner.lock() {
                 guard.insert(trimmed.to_owned(), entry.clone());
             }
             return entry;
         }
+
+        // Enforce strict per-context URL policy (`UrlContext::Image`) — blocks SVG data URIs,
+        // `file://`, `javascript:`, CRLF smuggling, userinfo, dot-segments, and unknown schemes.
+        let is_internal_rgba = is_allowed_internal_image_uri(trimmed);
+        if !is_internal_rgba
+            && let Err(err) = sanitize_url(trimmed, UrlContext::Image)
+        {
+            return self.cache_failed(trimmed, format!("blocked unsafe image URL: {err}"));
+        }
+
         if let Some(rest) = trimmed.strip_prefix("data:") {
             let entry = match decode_data_uri(rest) {
                 Ok(bmp) => CachedImageEntry::Ready(bmp),
@@ -328,8 +351,12 @@ impl FyreImageCache {
             return entry;
         }
 
-        // Remote `http://` URLs MUST NEVER block `terminal.draw()` — enqueue onto background worker!
+        // Remote `http://` URLs MUST NEVER block `terminal.draw()` — validate authority/SSRF
+        // synchronously first, then enqueue onto background worker!
         if trimmed.starts_with("http://") {
+            if let Err(err) = validate_http_image_url_sync(trimmed) {
+                return self.cache_failed(trimmed, err);
+            }
             let should_enqueue = if let Ok(mut guard) = self.inner.lock() {
                 if let Some(hit) = guard.get(trimmed) {
                     return hit;
@@ -355,9 +382,13 @@ impl FyreImageCache {
                 "unsupported image URL scheme in '{trimmed}' (supported: http://, data:, fyre://sample/)"
             )
         };
+        self.cache_failed(trimmed, err)
+    }
+
+    fn cache_failed(&self, key: &str, err: String) -> CachedImageEntry {
         let entry = CachedImageEntry::Failed(err);
         if let Ok(mut guard) = self.inner.lock() {
-            guard.insert(trimmed.to_owned(), entry.clone());
+            guard.insert(key.to_owned(), entry.clone());
         }
         entry
     }
@@ -1102,11 +1133,14 @@ fn decode_fyre_rgba(bytes: &[u8]) -> Result<FyreImageBitmap, String> {
     }
     let width = u32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
     let height = u32::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+    if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
+        return Err("invalid fyre+rgba dimensions".to_owned());
+    }
     let expected = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
-    if width == 0 || height == 0 || bytes.len() < 4 + expected {
-        return Err("invalid fyre+rgba dimensions or payload size".to_owned());
+    if bytes.len() < 4usize.saturating_add(expected) {
+        return Err("invalid fyre+rgba payload size".to_owned());
     }
     let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
     for chunk in bytes[4..4 + expected].chunks_exact(4) {
@@ -1218,15 +1252,101 @@ fn decode_ppm(bytes: &[u8]) -> Result<FyreImageBitmap, String> {
     })
 }
 
-fn http_get_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            // Block cloud metadata & link-local (`169.254.0.0/16`), unspecified (`0.0.0.0/8`),
+            // broadcast (`255.255.255.255`), and multicast (`224.0.0.0/4`).
+            // Note: `127.0.0.0/8` loopback remains allowed for local mock hosts/tests.
+            (oct[0] == 169 && oct[1] == 254)
+                || oct[0] == 0
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_ipv4_mapped_blocked = v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| is_blocked_ssrf_ip(IpAddr::V4(v4)));
+            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_ipv4_mapped_blocked
+        }
+    }
+}
+
+fn validate_http_image_url_sync(url: &str) -> Result<(), String> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("blocked HTTP URL containing whitespace or control bytes".to_owned());
+    }
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| "only http:// supported in built-in std fetcher".to_owned())?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let (without_frag, _) = rest.split_once('#').unwrap_or((rest, ""));
+    let host_port = without_frag.split('/').next().unwrap_or("");
+    if host_port.is_empty() || host_port.contains('@') {
+        return Err("blocked malformed HTTP host or userinfo".to_owned());
+    }
+    let host_only = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("blocked malformed IPv6 literal in image URL".to_owned());
+        };
+        if !tail.is_empty() {
+            let Some(port_s) = tail.strip_prefix(':') else {
+                return Err("blocked malformed IPv6 authority in image URL".to_owned());
+            };
+            if port_s.parse::<u16>().is_err() {
+                return Err("blocked invalid port in image URL".to_owned());
+            }
+        }
+        ipv6
+    } else if let Some((h, port_s)) = host_port.rsplit_once(':') {
+        if port_s.parse::<u16>().is_err() {
+            return Err("blocked invalid port in image URL".to_owned());
+        }
+        h
+    } else {
+        host_port
     };
-    let addr_str = if host_port.contains(':') {
+    if host_only.is_empty() {
+        return Err("blocked empty HTTP host in image URL".to_owned());
+    }
+    if let Ok(ip) = host_only.parse::<IpAddr>()
+        && is_blocked_ssrf_ip(ip)
+    {
+        return Err(format!("blocked SSRF/metadata target IP '{ip}'"));
+    }
+    Ok(())
+}
+
+fn http_get_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    // Re-validate strict Image URL policy and reject any CRLF/control/whitespace injection.
+    sanitize_url(url, UrlContext::Image).map_err(|err| format!("blocked unsafe HTTP URL: {err}"))?;
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("blocked HTTP URL containing whitespace or control bytes".to_owned());
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "only http:// supported in built-in std fetcher".to_owned())?;
+    let (without_frag, _) = rest.split_once('#').unwrap_or((rest, ""));
+    let (host_port, path) = match without_frag.find('/') {
+        Some(idx) => (&without_frag[..idx], &without_frag[idx..]),
+        None => (without_frag, "/"),
+    };
+    if host_port.is_empty()
+        || host_port.contains('@')
+        || host_port.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || path.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return Err("blocked malformed HTTP host or request-target".to_owned());
+    }
+    let addr_str = if host_port.starts_with('[') {
+        if host_port.contains("]:") {
+            host_port.to_owned()
+        } else {
+            format!("{host_port}:80")
+        }
+    } else if host_port.contains(':') {
         host_port.to_owned()
     } else {
         format!("{host_port}:80")
@@ -1236,12 +1356,15 @@ fn http_get_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("DNS resolution failed: {e}"))?
         .next()
         .ok_or_else(|| "no socket address found".to_owned())?;
+    if is_blocked_ssrf_ip(addr.ip()) {
+        return Err(format!("blocked SSRF target IP {}", addr.ip()));
+    }
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("HTTP connect failed: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nUser-Agent: fyre-ratatui/0.2\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nUser-Agent: fyre-ratatui/0.3\r\n\r\n"
     );
     stream
         .write_all(req.as_bytes())
@@ -1419,7 +1542,8 @@ pub fn render_image_loading_placeholder(area: Rect, buf: &mut Buffer, alt: &str,
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let label = if alt.trim().is_empty() { "image" } else { alt.trim() };
+    let clean = sanitize_terminal_text(alt);
+    let label = if clean.trim().is_empty() { "image" } else { clean.trim() };
     Paragraph::new(Line::from(Span::styled(
         format!("[IMG: Loading {label}...]"),
         style.add_modifier(Modifier::DIM),
@@ -1432,7 +1556,8 @@ pub fn render_image_alt_fallback(area: Rect, buf: &mut Buffer, alt: &str, style:
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let label = if alt.trim().is_empty() { "[image]" } else { alt.trim() };
+    let clean = sanitize_terminal_text(alt);
+    let label = if clean.trim().is_empty() { "[image]" } else { clean.trim() };
     Paragraph::new(Line::from(Span::styled(
         format!("[IMG: {label}]"),
         style.add_modifier(Modifier::ITALIC),

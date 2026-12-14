@@ -1,9 +1,10 @@
 //! Responsive Ratatui 0.30.2 interactive Showcase shell (`ShowcaseApp`) with adaptive sidebar,
 //! compact narrow route strip, live telemetry header, Source Inspector modal, and headless dumps.
 
-use fyre_bridge::{FyreColorDepth, FyreColorScheme, VML_MEDIA_TYPE};
+use fyre_bridge::{FyreColorDepth, FyreColorScheme};
 use fyre_ratatui::{
-    adapt_color, buffer_to_ansi, buffer_to_string, centered_rect, display_width, render_session,
+    VML_MEDIA_TYPE, adapt_color, buffer_to_ansi, buffer_to_string, centered_rect, display_width,
+    profile_color_depth, profile_cols, profile_rows, profile_unicode, render_session,
 };
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -52,7 +53,11 @@ impl ShowcaseApp {
         }
 
         let profile = self.controller.session().client_profile.clone();
-        let theme = ShellTheme::from_profile(profile.color_scheme, profile.color_depth, profile.unicode);
+        let theme = ShellTheme::from_profile(
+            profile.color_scheme,
+            profile_color_depth(&profile),
+            profile_unicode(&profile),
+        );
 
         // Paint shell background in Light mode for clean high contrast.
         if theme.bg != Color::Reset {
@@ -352,8 +357,8 @@ impl ShowcaseApp {
         let diags = session.store.all_diagnostics().len();
         let scheme = session.client_profile.color_scheme.as_str();
         let current_url = session.current_url.clone();
-        let cols_w = session.client_profile.cols;
-        let rows_h = session.client_profile.rows;
+        let cols_w = profile_cols(&session.client_profile);
+        let rows_h = profile_rows(&session.client_profile);
         let preset_short = self
             .controller
             .state

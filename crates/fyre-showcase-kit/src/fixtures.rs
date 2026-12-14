@@ -1,6 +1,9 @@
 //! Shared reactive state and VML 2.0 (`text/ratatui+vml`) document builders for all 16 showcase screens.
 
 use fyre_bridge::FyreClientProfile;
+use fyre_ratatui::{
+    profile_color_depth, profile_cols, profile_mouse, profile_rows, profile_term, profile_unicode,
+};
 
 use crate::routes::TargetPreset;
 
@@ -300,7 +303,13 @@ pub fn build_terminal_native_vml(state: &ShowcaseState, profile: &FyreClientProf
         }
     };
 
-    let preset_buttons = if profile.cols < 85 {
+    let cols = profile_cols(profile);
+    let rows = profile_rows(profile);
+    let depth = profile_color_depth(profile);
+    let unicode = profile_unicode(profile);
+    let mouse = profile_mouse(profile);
+    let term = profile_term(profile);
+    let preset_buttons = if cols < 85 {
         format!(
             r#"        <Grid columns="3" gap="1">
           <Button id="preset-desktop" variant="{v_desk}">Desktop</Button>
@@ -360,14 +369,14 @@ pub fn build_terminal_native_vml(state: &ShowcaseState, profile: &FyreClientProf
             preset_buttons = preset_buttons,
             dialect = xml_escape(&profile.dialect),
             target = profile.target.as_str(),
-            depth = profile.color_depth.as_str(),
+            depth = depth.as_str(),
             scheme = profile.color_scheme.as_str(),
-            cols = profile.cols,
-            rows = profile.rows,
-            unicode = profile.unicode,
-            mouse = profile.mouse,
+            cols = cols,
+            rows = rows,
+            unicode = unicode,
+            mouse = mouse,
             motion = profile.reduced_motion,
-            term = xml_escape(&profile.term),
+            term = xml_escape(term),
         ),
     )
 }
@@ -429,7 +438,7 @@ pub fn build_vss_vml(state: &ShowcaseState, profile: &FyreClientProfile) -> Stri
         <Text>Press 'i' to inspect the live VML, ratatui.vss, and tokens.vss stylesheets.</Text>
       </Block>"##,
             scheme = profile.color_scheme.as_str(),
-            cols = profile.cols,
+            cols = profile_cols(profile),
             v_comp = if state.vss_compact { "primary" } else { "secondary" },
             comp_txt = if state.vss_compact { "ON" } else { "OFF" },
             v_hi = if state.vss_highlight { "primary" } else { "secondary" },
@@ -441,7 +450,7 @@ pub fn build_vss_vml(state: &ShowcaseState, profile: &FyreClientProfile) -> Stri
             } else {
                 "Normal cascade active (toggle Inline reset; to wipe inherited styles)."
             },
-            media_label = if profile.cols >= 90 { "min-cols: 90" } else { "max-cols: 89" },
+            media_label = if profile_cols(profile) >= 90 { "min-cols: 90" } else { "max-cols: 89" },
         ),
     )
 }
@@ -543,12 +552,12 @@ pub fn build_controls_vml(state: &ShowcaseState) -> String {
     )
 }
 
-/// Route 06: `/forms` — Interactive Forms & Two-Way Bindings.
+/// Route 06: `/forms` — Interactive Forms & Control State.
 #[must_use]
 pub fn build_forms_vml(state: &ShowcaseState) -> String {
     let pw_len = state.form_password.chars().count();
     wrap_vml(
-        "Interactive Forms & Two-Way Bindings",
+        "Interactive Forms & Control State",
         "",
         &format!(
             r#"      <Grid columns="2" gap="1">
@@ -563,7 +572,7 @@ pub fn build_forms_vml(state: &ShowcaseState) -> String {
             </HStack>
           </VStack>
         </Block>
-        <Block class="card success" title="Live Two-Way Echo Summary">
+        <Block class="card success" title="Live Control State Echo">
           <VStack gap="1">
             <Text class="muted">LIVE HOST CONTROL STATE</Text>
             <Text id="form-echo-user">Username: <Span style="fg(#38bdf8); bold()">{user_disp}</Span></Text>
@@ -631,8 +640,8 @@ pub fn build_layout_vml(profile: &FyreClientProfile) -> String {
           <Block class="card warning" title="Tile C"><Text>Deterministic layout</Text></Block>
         </Grid>
       </Block>"#,
-            cols = profile.cols,
-            rows = profile.rows,
+            cols = profile_cols(profile),
+            rows = profile_rows(profile),
         ),
     )
 }
@@ -1146,7 +1155,7 @@ pub fn build_media_vml(state: &ShowcaseState, profile: &FyreClientProfile) -> St
             "Fyre Ember radial bitmap — 2 vertical pixels per terminal cell via ▀/▄",
         ),
     };
-    let mode = if profile.unicode && profile.color_depth != fyre_bridge::FyreColorDepth::Mono {
+    let mode = if profile_unicode(profile) && profile_color_depth(profile) != fyre_bridge::FyreColorDepth::Mono {
         "Half-Block TrueColor (▀/▄)"
     } else {
         "ASCII Luminance Ramp ( .:-=+*#%@)"
